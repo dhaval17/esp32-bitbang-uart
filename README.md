@@ -31,7 +31,7 @@ You can also open the `.ino` in the Arduino IDE and pick **ESP32 Dev Module**.
 
 ## Verified result
 
-Tested 2026-12-19 on a classic ESP32 (ESP32-WROOM-32 DevKit, CP210x USB bridge),
+Tested 2026-12-19 on a classic ESP32 dev board (CP210x USB bridge),
 arduino-esp32 core 4.0.0, at 9600 baud (25,000 CPU cycles per bit at 240 MHz):
 
 ```
