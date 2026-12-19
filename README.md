@@ -29,6 +29,22 @@ You can also open the `.ino` in the Arduino IDE and pick **ESP32 Dev Module**.
   (errors: 0)
 ```
 
+## Verified result
+
+Tested 2026-12-19 on a classic ESP32 (ESP32-WROOM-32 DevKit, CP210x USB bridge),
+arduino-esp32 core 4.0.0, at 9600 baud (25,000 CPU cycles per bit at 240 MHz):
+
+```
+0.90s  [HW received] Hello from bit-bang TX!
+1.10s  [SW received] Hello from hardware TX!
+         (errors: 0)
+3.11s  [HW received] Hello from bit-bang TX!
+3.31s  [SW received] Hello from hardware TX!
+         (errors: 0)
+```
+
+Both directions work, with no framing errors.
+
 ## How it works
 
 - **Frame:** the line idles HIGH. Each byte is a LOW start bit, 8 data bits
