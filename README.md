@@ -15,11 +15,18 @@ The v1 release (terminal bridge only) is kept at tag
 
 ## Quick start
 
+**New ESP32?** Follow [docs/getting-started.md](docs/getting-started.md): it
+goes from an unflashed board to the running app, step by step, with fixes for
+the usual snags (drivers, permissions, BOOT button, Python packages).
+
+In short, from the repository folder:
+
 ```bash
 tools/install_toolchain.sh        # once: arduino-cli + ESP32 board package
-tools/flash.sh                    # build and flash the firmware (uart_bridge/)
-pip install -r requirements.txt   # pyserial, pyqtgraph, numpy, PyQt6
-python3 -m uartkit gui            # the desktop app
+tools/flash.sh /dev/ttyUSB0       # build and flash the firmware (uart_bridge/)
+sudo apt install python3-serial python3-pyqtgraph python3-pyqt6 python3-numpy
+                                  # (Ubuntu/Debian; elsewhere: a venv + pip install -r requirements.txt)
+python3 -m uartkit gui /dev/ttyUSB0
 ```
 
 Wire **device GND → ESP32 GND**, **device TX → GPIO 16**, and (to type)
@@ -35,8 +42,8 @@ Wire **device GND → ESP32 GND**, **device TX → GPIO 16**, and (to type)
 
 ![Detect tab: router console detected as 57600 8N1](docs/images/gui-detect.png)
 
-Step-by-step guide, from wiring to troubleshooting:
-[docs/uart-bridge-guide.md](docs/uart-bridge-guide.md).
+Guides: [getting started](docs/getting-started.md) (flash a new ESP32, start the app) and
+[using it on a device](docs/uart-bridge-guide.md) (find pins, wire, detect, talk, troubleshoot).
 
 ## Command line
 
@@ -69,7 +76,7 @@ uart_bridge/        ESP32 firmware: bridge mode (terminal) + control mode (raw c
 uartkit/            PC side: decoder, detector, device protocol, desktop app
 tools/              install, flash, console, capture, send, baud estimation
 tests/              detection tests on synthetic signals
-docs/               step-by-step guide
+docs/               getting started, and the full usage guide
 esp32-bitbang-uart.ino   bit-banged UART demo (one message each way)
 baud_sweep/         bit-banged UART speed test, 9600 baud to 4 Mbaud
 ```

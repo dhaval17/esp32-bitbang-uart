@@ -29,6 +29,9 @@ then gives you a terminal. That's the easiest path, covered in step 5.
 
 ---
 
+> New ESP32 board? Start with [getting-started.md](getting-started.md): it
+> covers flashing and starting the app. This guide covers using it on a device.
+
 ## What you need
 
 - An ESP32 dev board and its USB cable
