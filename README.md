@@ -152,3 +152,8 @@ What it shows:
 3. Add a parity bit (8E1).
 4. Make RX interrupt-driven with `attachInterrupt()` on the falling edge.
 5. Detune the baud by 3% and then 5% to find the timing tolerance.
+
+## License
+
+MIT: see [LICENSE](LICENSE). You may use, modify and share this code, including
+commercially, as long as you keep the copyright notice.
