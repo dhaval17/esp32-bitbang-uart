@@ -2,3 +2,5 @@ build/
 *.bin
 *.elf
 *.map
+captures/
+__pycache__/

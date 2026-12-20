@@ -1,4 +1,55 @@
-# ESP32 bit-banged UART
+# ESP32 UART toolkit
+
+Two things built on a plain ESP32 dev board:
+
+1. **A UART reader/writer.** The ESP32 works as a USB serial adapter for
+   another device's debug port, such as a router, camera or GPS module. It
+   can auto-detect the baud rate. Step-by-step guide:
+   [docs/uart-bridge-guide.md](docs/uart-bridge-guide.md).
+2. **A bit-banged UART.** A software UART on plain GPIO pins, plus a sweep
+   that finds its speed limit (TX clean to 4 Mbaud, RX to 1.5 Mbaud).
+
+## Quick start: read and write a device's UART
+
+```bash
+tools/install_toolchain.sh        # once: arduino-cli + ESP32 board package
+tools/flash.sh                    # build and flash the bridge firmware
+tools/console.sh                  # interactive terminal (921600 on the PC side)
+```
+
+Wire **device GND → ESP32 GND**, **device TX → GPIO 16**, and (to type)
+**device RX → GPIO 17**. Never connect VCC, and check that the device's UART
+is 3.3 V first.
+
+In the console, press **Ctrl+]** then `a` to auto-detect the device's baud
+rate, `+`/`-` to step through rates, or `?` for help. The rate is saved in the
+ESP32 and survives resets.
+
+| Script | What it does |
+|--------|--------------|
+| `tools/install_toolchain.sh` | Installs arduino-cli and the ESP32 board package (Linux, macOS) |
+| `tools/flash.sh [port] [sketch]` | Builds and flashes a sketch (default `uart_bridge`) |
+| `tools/console.sh [port]` | Opens picocom, screen or miniterm at 921600 |
+| `tools/capture.py port [-o file]` | Records raw output to a file, such as a boot log |
+| `tools/send.py port "command"` | Sends one command and prints the reply |
+| `tools/detect_baud.py capture --captured-at N` | Estimates the real baud rate from a garbled capture |
+
+Tested on a classic ESP32 dev board (CP210x) with arduino-esp32 4.0.0, reading
+and typing into a MediaTek MT7620 router's root console at 57,600 baud.
+
+## Repository layout
+
+```
+uart_bridge/        USB <-> UART bridge firmware (runtime baud, auto-detect)
+tools/              install, flash, console, capture, send, baud detection
+docs/               step-by-step guide for the reader/writer
+esp32-bitbang-uart.ino   bit-banged UART demo (one message each way)
+baud_sweep/         bit-banged UART speed test, 9600 baud to 4 Mbaud
+```
+
+---
+
+# Part 2: Bit-banged UART
 
 A software UART (8N1) on a classic ESP32. Bits go out and come in through
 plain GPIO pins, timed with the CPU cycle counter, without the UART peripheral.
@@ -11,23 +62,18 @@ The ESP32's hardware UART2 checks the result in both directions.
 | 1    | GPIO 25 (soft TX)      | GPIO 16 (Serial2 RX)    |
 | 2    | GPIO 17 (Serial2 TX)   | GPIO 26 (soft RX)       |
 
-## Build and flash (arduino-cli)
+These are loopback jumpers on the ESP32 itself. Remove them before using the
+bridge.
+
+## Build and flash
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32 .
-arduino-cli upload  --fqbn esp32:esp32:esp32 -p /dev/ttyUSB0 .
+tools/flash.sh /dev/ttyUSB0 .             # the demo (sketch in the repo root)
+tools/flash.sh /dev/ttyUSB0 baud_sweep    # the speed sweep
 arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200
 ```
 
 You can also open the `.ino` in the Arduino IDE and pick **ESP32 Dev Module**.
-
-## Expected output
-
-```
-[HW received] Hello from bit-bang TX!
-[SW received] Hello from hardware TX!
-  (errors: 0)
-```
 
 ## Verified result
 
@@ -64,11 +110,6 @@ same wiring. At each rate it sends all 256 byte values in each direction, as
 four back-to-back bursts of 64 bytes, and counts wrong or missing bytes. The
 bit loops run from internal RAM (`IRAM_ATTR`), so flash-cache misses can't
 stretch a bit.
-
-```bash
-arduino-cli compile --fqbn esp32:esp32:esp32 baud_sweep
-arduino-cli upload  --fqbn esp32:esp32:esp32 -p /dev/ttyUSB0 baud_sweep
-```
 
 Result on 2026-12-19 (identical across three consecutive sweeps):
 
