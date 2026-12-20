@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>UART Kit</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17507a"/><stop offset="1" stop-color="#0a1d2e"/>
+    </linearGradient>
+    <clipPath id="lens"><circle cx="156" cy="117" r="50"/></clipPath>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#bg)"/>
+  <polyline points="26,90 52,90 52,144 76,144 76,90 98,90 98,144 120,144 120,90 142,90 142,144 186,144 186,90 230,90" stroke="#3fe0c5" stroke-width="13" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="156" cy="117" r="50" fill="#ffffff" fill-opacity="0.157"/>
+  <polyline points="26,90 52,90 52,144 76,144 76,90 98,90 98,144 120,144 120,90 142,90 142,144 186,144 186,90 230,90" stroke="#ffc24a" stroke-width="15" fill="none" stroke-linecap="round" stroke-linejoin="round" clip-path="url(#lens)"/>
+  <line x1="195" y1="156" x2="226" y2="187" stroke="#ffc24a" stroke-width="22" stroke-linecap="round"/>
+  <circle cx="156" cy="117" r="50" fill="none" stroke="#ffffff" stroke-width="12"/>
+</svg>

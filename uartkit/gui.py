@@ -11,6 +11,7 @@ Needs a Qt binding (PyQt6, PySide6 or PyQt5), pyqtgraph and numpy
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 
@@ -35,6 +36,7 @@ from .device import Kit, list_ports
 from .signal import Capture
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 DETECT_TAB, TERMINAL_TAB = 0, 1
 TRACE_COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b"]
 MAX_LABELS = 400
@@ -652,8 +654,23 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Saved {path}")
 
 
+def app_icon() -> QtGui.QIcon:
+    """The app icon, at every size drawn by tools/make_icon.py."""
+    icon = QtGui.QIcon()
+    for s in (16, 24, 32, 48, 64, 128, 256, 512):
+        path = os.path.join(ASSETS, f"icon-{s}.png")
+        if os.path.exists(path):
+            icon.addFile(path, QtCore.QSize(s, s))
+    return icon
+
+
 def main(port: str | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("UART Kit")
+    # On Wayland the dock looks up the icon by this name in uartkit.desktop
+    # (tools/install_desktop_entry.sh); elsewhere the window icon is used.
+    app.setDesktopFileName("uartkit")
+    app.setWindowIcon(app_icon())
     pg.setConfigOptions(antialias=False)
     w = MainWindow(port)
     w.resize(1280, 860)

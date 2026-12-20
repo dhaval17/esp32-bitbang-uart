@@ -1,4 +1,4 @@
-# ESP32 UART toolkit
+# <img src="uartkit/assets/icon.svg" width="40" align="top" alt=""> ESP32 UART toolkit
 
 Turn a plain ESP32 dev board into a tool for unknown serial ports:
 
@@ -53,6 +53,7 @@ Guides: [getting started](docs/getting-started.md) (flash a new ESP32, start the
 | `python3 -m uartkit detect PORT [--pins 16,4] [--save cap.json] [--apply]` | Capture, detect and print the settings |
 | `python3 -m uartkit analyze cap.json` | Detect settings in a saved capture, offline |
 | `python3 -m uartkit bridge PORT` | Return the firmware to terminal mode |
+| `tools/install_desktop_entry.sh` | Adds UART Kit, with its icon, to your Linux app list (`--uninstall` removes it) |
 | `tools/install_toolchain.sh` | Installs arduino-cli and the ESP32 board package (Linux, macOS) |
 | `tools/flash.sh [port] [sketch]` | Builds and flashes a sketch (default `uart_bridge`) |
 | `tools/console.sh [port]` | Plain terminal (picocom, screen or miniterm) at 921600 |

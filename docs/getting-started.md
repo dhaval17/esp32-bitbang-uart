@@ -193,6 +193,13 @@ The port is optional: without it, choose it from the list in the window.
    device. When the settings appear, click **Use these settings → Terminal**.
    Details are in step 5 of the bridge guide.
 
+**Optional (Linux): add it to your app list.** This puts UART Kit, with its
+icon, in your desktop's app search, so you can pin it to the dock:
+
+```bash
+tools/install_desktop_entry.sh            # --uninstall removes it
+```
+
 While the app is connected it holds the serial port, so `tools/console.sh`
 and the other tools can't use it. Click **Disconnect** (or close the window)
 first: that also puts the firmware back into terminal mode.
@@ -207,6 +214,7 @@ first: that also puts the firmware back into terminal mode.
 | Flash firmware | `tools/flash.sh /dev/ttyUSB0` |
 | Check firmware | `python3 -m uartkit bridge /dev/ttyUSB0` |
 | Start the app | `python3 -m uartkit gui /dev/ttyUSB0` |
+| Add to the Linux app list | `tools/install_desktop_entry.sh` |
 | Detect from the command line | `python3 -m uartkit detect /dev/ttyUSB0 --apply` |
 | Plain terminal | `tools/console.sh /dev/ttyUSB0` |
 | Run the tests | `python3 -m pytest tests` |
