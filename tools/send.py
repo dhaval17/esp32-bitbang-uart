@@ -12,27 +12,19 @@ Needs pyserial (pip install pyserial).
 Careful: whatever you send runs on the device, often as root.
 """
 import argparse
+import os
 import sys
 import time
 
 try:
-    import serial
+    import serial  # noqa: F401
 except ImportError:
     sys.exit("pyserial is missing: pip install pyserial")
 
-PC_BAUD = 921600
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from uartkit.port import ensure_bridge, open_port  # noqa: E402
+
 EOLS = {"lf": b"\n", "cr": b"\r", "crlf": b"\r\n"}
-
-
-def open_without_reset(port):
-    """Open the port without resetting the ESP32.
-
-    Dev boards wire DTR and RTS to the ESP32's reset and boot pins. Linux turns
-    both on when a port opens, which the board ignores, and pyserial's default
-    keeps them on. Switching them off one at a time would pulse reset, which
-    restarts the bridge and sends junk to the device while GPIO 17 floats.
-    """
-    return serial.Serial(port, PC_BAUD, timeout=0.05)
 
 
 def main():
@@ -44,9 +36,11 @@ def main():
     ap.add_argument("--timeout", type=float, default=30, help="stop after this many seconds in total (default 30)")
     args = ap.parse_args()
 
-    s = open_without_reset(args.port)
-    time.sleep(0.2)
-    s.reset_input_buffer()
+    s = open_port(args.port)
+    try:
+        ensure_bridge(s)               # bridge mode, stale/replayed data cleared
+    except RuntimeError as e:
+        sys.exit(str(e))
     s.write(args.command.encode() + EOLS[args.eol])
 
     start = last = time.time()

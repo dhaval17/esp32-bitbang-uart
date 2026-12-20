@@ -4,3 +4,4 @@ build/
 *.map
 captures/
 __pycache__/
+.pytest_cache/

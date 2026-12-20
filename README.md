@@ -1,48 +1,75 @@
 # ESP32 UART toolkit
 
-Two things built on a plain ESP32 dev board:
+Turn a plain ESP32 dev board into a tool for unknown serial ports:
 
-1. **A UART reader/writer.** The ESP32 works as a USB serial adapter for
-   another device's debug port, such as a router, camera or GPS module. It
-   can auto-detect the baud rate. Step-by-step guide:
-   [docs/uart-bridge-guide.md](docs/uart-bridge-guide.md).
+1. **UART Kit (v2): find the settings, then talk.** The ESP32 records the raw
+   signal on one or more pins. A desktop app works out the baud rate,
+   polarity (normal or inverted) and frame format (data bits, parity, stop
+   bits), shows the waveform with the decoded characters, then gives you a
+   terminal to read and write the device.
 2. **A bit-banged UART.** A software UART on plain GPIO pins, plus a sweep
    that finds its speed limit (TX clean to 4 Mbaud, RX to 1.5 Mbaud).
 
-## Quick start: read and write a device's UART
+The v1 release (terminal bridge only) is kept at tag
+[`v1.0`](../../tree/v1.0) and branch [`v1`](../../tree/v1).
+
+## Quick start
 
 ```bash
 tools/install_toolchain.sh        # once: arduino-cli + ESP32 board package
-tools/flash.sh                    # build and flash the bridge firmware
-tools/console.sh                  # interactive terminal (921600 on the PC side)
+tools/flash.sh                    # build and flash the firmware (uart_bridge/)
+pip install -r requirements.txt   # pyserial, pyqtgraph, numpy, PyQt6
+python3 -m uartkit gui            # the desktop app
 ```
 
 Wire **device GND → ESP32 GND**, **device TX → GPIO 16**, and (to type)
-**device RX → GPIO 17**. Never connect VCC, and check that the device's UART
-is 3.3 V first.
+**device RX → GPIO 17**. Never connect VCC. The ESP32 is 3.3 V only: RS-232
+(±12 V) needs a level converter, whatever polarity the app detects.
 
-In the console, press **Ctrl+]** then `a` to auto-detect the device's baud
-rate, `+`/`-` to step through rates, or `?` for help. The rate is saved in the
-ESP32 and survives resets.
+**In the app:**
+1. **Detect tab:** click **Capture & detect**, then power-cycle the device.
+   You get the waveform with decoded characters, the detected settings with
+   a confidence rating, and the decoded text. Record several pins at once
+   (e.g. `16,4,5`) to find which one carries data.
+2. Click **Use these settings → Terminal**: read the device and type commands.
 
-| Script | What it does |
-|--------|--------------|
+![Detect tab: router console detected as 57600 8N1](docs/images/gui-detect.png)
+
+Step-by-step guide, from wiring to troubleshooting:
+[docs/uart-bridge-guide.md](docs/uart-bridge-guide.md).
+
+## Command line
+
+| Command | What it does |
+|---------|--------------|
+| `python3 -m uartkit gui [port]` | Desktop app: detect and terminal |
+| `python3 -m uartkit detect PORT [--pins 16,4] [--save cap.json] [--apply]` | Capture, detect and print the settings |
+| `python3 -m uartkit analyze cap.json` | Detect settings in a saved capture, offline |
+| `python3 -m uartkit bridge PORT` | Return the firmware to terminal mode |
 | `tools/install_toolchain.sh` | Installs arduino-cli and the ESP32 board package (Linux, macOS) |
 | `tools/flash.sh [port] [sketch]` | Builds and flashes a sketch (default `uart_bridge`) |
-| `tools/console.sh [port]` | Opens picocom, screen or miniterm at 921600 |
-| `tools/capture.py port [-o file]` | Records raw output to a file, such as a boot log |
+| `tools/console.sh [port]` | Plain terminal (picocom, screen or miniterm) at 921600 |
+| `tools/capture.py port [-o file]` | Records decoded output to a file, such as a boot log |
 | `tools/send.py port "command"` | Sends one command and prints the reply |
-| `tools/detect_baud.py capture --captured-at N` | Estimates the real baud rate from a garbled capture |
+| `tools/detect_baud.py capture --captured-at N` | Estimates the baud rate from a garbled text capture |
 
-Tested on a classic ESP32 dev board (CP210x) with arduino-esp32 4.0.0, reading
-and typing into a MediaTek MT7620 router's root console at 57,600 baud.
+A terminal works without the app too: in `tools/console.sh`, press **Ctrl+]**
+then `a` (auto-detect baud), `+`/`-` (step through rates) or `?` (help).
+
+Tested on a classic ESP32 dev board (CP2102) with arduino-esp32 4.0.0, reading
+and typing into a MediaTek MT7620 router's root console: detected as 57,600
+8N1, normal polarity, from its live output. Detection is also tested on
+synthetic signals from 4,800 to 921,600 baud, with both polarities and six
+frame formats (`python3 -m pytest tests`).
 
 ## Repository layout
 
 ```
-uart_bridge/        USB <-> UART bridge firmware (runtime baud, auto-detect)
-tools/              install, flash, console, capture, send, baud detection
-docs/               step-by-step guide for the reader/writer
+uart_bridge/        ESP32 firmware: bridge mode (terminal) + control mode (raw capture)
+uartkit/            PC side: decoder, detector, device protocol, desktop app
+tools/              install, flash, console, capture, send, baud estimation
+tests/              detection tests on synthetic signals
+docs/               step-by-step guide
 esp32-bitbang-uart.ino   bit-banged UART demo (one message each way)
 baud_sweep/         bit-banged UART speed test, 9600 baud to 4 Mbaud
 ```

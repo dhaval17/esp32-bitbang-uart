@@ -15,22 +15,12 @@ import sys
 import time
 
 try:
-    import serial
+    import serial  # noqa: F401
 except ImportError:
     sys.exit("pyserial is missing: pip install pyserial")
 
-PC_BAUD = 921600
-
-
-def open_without_reset(port):
-    """Open the port without resetting the ESP32.
-
-    Dev boards wire DTR and RTS to the ESP32's reset and boot pins. Linux turns
-    both on when a port opens, which the board ignores, and pyserial's default
-    keeps them on. Switching them off one at a time would pulse reset, which
-    restarts the bridge and sends junk to the device while GPIO 17 floats.
-    """
-    return serial.Serial(port, PC_BAUD, timeout=0.2)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from uartkit.port import ensure_bridge, open_port  # noqa: E402
 
 
 def main():
@@ -44,10 +34,13 @@ def main():
     out = args.output or os.path.join("captures", time.strftime("capture-%Y%m%d-%H%M%S.log"))
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
 
-    s = open_without_reset(args.port)
-    time.sleep(0.2)
-    s.reset_input_buffer()
-    print(f"Recording {args.port} to {out}. Power on or reboot the device now. Ctrl+C to stop.",
+    s = open_port(args.port)
+    try:
+        settings = ensure_bridge(s)    # bridge mode, stale/replayed data cleared
+    except RuntimeError as e:
+        sys.exit(str(e))
+    print(f"Recording {args.port} (device UART {settings}) to {out}.\n"
+          "Power on or reboot the device now. Ctrl+C to stop.",
           file=sys.stderr)
 
     total = printable = 0

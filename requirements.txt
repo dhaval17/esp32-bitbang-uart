@@ -1,0 +1,5 @@
+pyserial>=3.5
+pyqtgraph>=0.13
+numpy
+PyQt6          # or PySide6 / PyQt5: any Qt binding pyqtgraph supports
+pytest         # only for running the tests

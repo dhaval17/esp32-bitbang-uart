@@ -12,11 +12,19 @@ log, and type into it.
                                  GND      ────────  GND
 ```
 
-The bridge firmware lets you change the device's baud rate, or auto-detect it,
-from your terminal without reflashing.
+You never need to reflash to try settings. The firmware has two modes:
+
+- **Control mode** (used by the desktop app): records the raw signal on up to 7
+  pins and sets the UART to any baud rate, frame format and polarity.
+- **Bridge mode** (the default at power-on): passes bytes straight through, for
+  any serial terminal, with Ctrl+] key commands to change the baud rate.
+
+The **desktop app** (`python3 -m uartkit gui`) uses control mode to work out
+an unknown port's baud rate, polarity and frame format from the raw signal,
+then gives you a terminal. That's the easiest path, covered in step 5.
 
 **Tested on:** a classic ESP32 dev board (CP210x USB chip) with arduino-esp32
-4.0.0, reading and writing the console of a MediaTek MT7620 router at
+4.0.0 and the v2 desktop app, reading and writing the console of a MediaTek MT7620 router at
 57,600 baud. Other ESP32 variants should work but are untested.
 
 ---
@@ -56,7 +64,11 @@ which is about 1 GB and can take 10+ minutes. **Run it in a single terminal
 and let it finish.** Running two installs at the same time makes them fight
 over the same files.
 
-Python scripts need pyserial: `pip install pyserial` (often already installed).
+Then the Python side (pyserial, pyqtgraph, numpy and a Qt binding):
+
+```bash
+pip install -r requirements.txt
+```
 
 ## Step 2: Flash the bridge firmware
 
@@ -103,7 +115,36 @@ ground). If it's 1.8 V, you need a level shifter.
 TX always goes to RX: what the device sends, the ESP32 receives. Starting
 listen-only means nothing can disturb the device while you find its settings.
 
-## Step 5: Open the console and power on the device
+## Step 5: Detect the settings with the app
+
+```bash
+python3 -m uartkit gui
+```
+
+1. Choose the ESP32's port and click **Connect**.
+2. On the **Detect** tab, keep pins at `16` (or list several, e.g. `16,4,5`,
+   to find which pin carries data), click **Capture & detect**, then
+   **power-cycle the device** within the wait time. Recording starts at the
+   first edge.
+3. The app shows:
+   - the **waveform** of each pin, with the decoded characters above the bits
+     (red means a framing or parity error),
+   - a **table** per pin: baud rate (standard and measured), polarity, frame
+     format, error rates, how much of it is readable text, and a confidence
+     rating,
+   - the **decoded text** with the best settings, plus the runner-up settings.
+4. Click **Use these settings → Terminal**. The ESP32's UART is set to the
+   detected settings (saved in its flash), and you can read the device and type
+   commands. **Save capture…** keeps the raw signal for later:
+   `python3 -m uartkit analyze capture.json`.
+
+Without the app, the same detection runs from the command line:
+
+```bash
+python3 -m uartkit detect /dev/ttyUSB0 --pins 16 --apply
+```
+
+### Or use a plain terminal
 
 ```bash
 tools/console.sh
@@ -112,7 +153,7 @@ tools/console.sh
 You'll see the bridge's banner:
 
 ```
-[bridge] ready: device 115200 8N1, device TX->GPIO16, device RX<-GPIO17. Ctrl+] then ? for help.
+[bridge] ready: UART kit v2.0, device 115200 8N1, device TX->GPIO16, device RX<-GPIO17. Ctrl+] then ? for help.
 ```
 
 A line of garbage just before the banner is normal. It's the ESP32's own
@@ -123,9 +164,10 @@ text, skip to step 7.
 
 ## Step 6: Find the baud rate (if you see garbage)
 
-Unreadable symbols mean the baud rate is wrong. The bridge starts at 115,200,
-the most common rate, and the new setting is saved in the ESP32's flash, so
-you only find it once per device. Three ways:
+Unreadable symbols mean the settings are wrong. The app (step 5) finds the
+baud rate, polarity and format in one go. In a plain terminal, the bridge
+starts at 115,200, the most common rate, and any new setting is saved in the
+ESP32's flash, so you only find it once per device. Three terminal-only ways:
 
 **A. Auto-detect (easiest).** In the console, press **Ctrl+]** then **a**,
 then reboot the device within 15 seconds. The bridge times the pulses on the
@@ -219,6 +261,7 @@ In the console, press **Ctrl+]**, then:
 | `+` | Next standard baud rate (saved) |
 | `-` | Previous standard baud rate (saved) |
 | `a` | Auto-detect the baud rate from live traffic (15 s window) |
+| `c` | Switch to control mode (what the app uses; `python3 -m uartkit bridge PORT` switches back) |
 | Ctrl+] | Send a literal Ctrl+] to the device |
 
 Bridge messages always start with `[bridge]` on their own line, so they can't
@@ -233,7 +276,9 @@ be mistaken for device output.
 | You can read but typing does nothing | RX not connected; some devices disable console input, or the RX pad is unconnected on the board (often a missing 0 Ω resistor). |
 | Junk characters before your first command | GPIO 17 floats while the ESP32 resets; add a 10 kΩ pull-up to 3.3 V (step 7). |
 | `tools/flash.sh` says the port is in use | Close the console (or any other serial terminal) first. |
-| A capture shows huge amounts of repeated text, more than the line could carry | Seen once or twice right after rewiring; it's a host-side glitch, not the device. Close and reopen the port. |
+| A terminal shows the same text repeating endlessly, faster than the line could carry it | A USB-adapter glitch after an ESP32 reset: it replays the last data until the ESP32 sends something new. The app and Python tools clear it automatically; in a plain terminal press Ctrl+] then `?`. |
+| The app says the ESP32 didn't answer | Flash the v2 firmware (`tools/flash.sh`). Close any other program using the port. |
+| Detection says "low" confidence | Record longer, or make the device print more (a full boot log is ideal). Check GND. |
 | ESP32 resets in a loop or won't flash | GPIO 12 / 0 / 2 / 15 are boot-strapping pins. Don't wire anything to them. |
 
 ## Windows
@@ -255,7 +300,7 @@ The bridge uses GPIO 16 (RX) and GPIO 17 (TX). To use others, edit
 GPIO 6–11 (wired to flash), the strapping pins 0, 2, 5, 12 and 15, and
 34–39 for TX (input only). Auto-detect needs the RX pin to be GPIO 0–31.
 
-## How auto-detect works
+## How the terminal's auto-detect works (Ctrl+] a)
 
 The ESP32 polls the RX pin with interrupts off, timestamping each edge with
 the CPU cycle counter (240 cycles per microsecond). It collects up to 400
@@ -263,3 +308,40 @@ pulse widths. Since single-bit pulses are very common in normal traffic, the
 5th-percentile width is one bit time, which also ignores the occasional
 glitch. `baud = CPU Hz / cycles per bit`, which it then rounds to the
 nearest standard rate (within 12%).
+
+## How detection works (v2)
+
+**Raw capture (ESP32).** The firmware polls the chosen pins with interrupts
+off and stores a CPU-cycle timestamp (4.2 ns at 240 MHz) and the pin levels at
+every change. Timing resolution is about 0.1–0.2 µs, set by the polling loop.
+Every 150 ms it pauses for about 1 ms so the ESP32's watchdog stays happy;
+those pauses are marked as blind gaps and shown as dotted lines on the
+waveform. A capture holds up to 20,000 edges, about 4,000 characters, then is
+uploaded to the PC.
+
+**Analysis (PC), per pin:**
+
+1. **Bit time.** Every pulse lasts a whole number of bit times. A low percentile
+   of pulse widths gives a first guess, which is then refined so all pulses fit
+   whole multiples as closely as possible. The result is rounded to a standard
+   rate if within 4%, otherwise the measured rate is used (e.g. MIDI's 31,250).
+2. **Polarity.** Inside a frame the active level lasts at most 9 bit times, so
+   any stretch longer than 11 bit times is the idle level: idle HIGH is normal,
+   idle LOW is inverted. With no pauses at all (dense traffic), the level
+   before the first edge decides, and the decode quality settles it.
+3. **Frame format.** The signal is decoded with every common format
+   (7 or 8 data bits; no, even or odd parity; 1 or 2 stop bits) in both
+   polarities. Each is scored on framing errors, parity errors and how much
+   of the result is readable text, with a small preference for common formats.
+   (8N2 traffic decodes perfectly as 8N1, so 8N1 is reported; for receiving
+   they're equivalent.)
+
+**Limits.** Detection works up to about 1 Mbaud, which covers practically every
+debug console. Inverted means inverted 3.3 V logic: true RS-232 (±12 V) must go
+through a level converter such as a MAX3232, or it will damage the ESP32.
+
+**Control protocol** (for scripts): in control mode the firmware takes text
+commands (`HELLO`, `STATUS`, `UART baud=… data=… parity=… stop=… invert=…`,
+`CAPTURE pins=… ms=… wait_ms=… edges=…`, `BRIDGE`) and answers with lines
+starting with `#`. See the top of `uart_bridge/uart_bridge.ino`, or use the
+`uartkit.device.Kit` class in Python.

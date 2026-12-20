@@ -17,6 +17,12 @@ if [ -z "$PORT" ]; then
   [ -n "$PORT" ] || { echo "No serial port found. Pass it: tools/console.sh /dev/ttyUSB0"; exit 1; }
 fi
 
+# Put the firmware in bridge mode and clear stale data (needs pyserial; optional).
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if python3 -c "import serial" 2>/dev/null; then
+  (cd "$ROOT" && python3 -m uartkit bridge "$PORT") || true
+fi
+
 echo "Connecting to $PORT at $PC_BAUD baud."
 echo "Bridge commands: Ctrl+] then ?  (help), + / - (change baud), a (auto-detect)."
 
