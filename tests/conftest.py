@@ -8,7 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, ".."), HERE]
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from simboard import SimBoard, compile_firmware  # noqa: E402
+from simboard import Cable, SimBoard, compile_firmware  # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -36,3 +36,16 @@ def board(firmware):
     yield start
     for b in boards:
         b.close()
+
+
+@pytest.fixture
+def cable(board):
+    """cable(sim) puts a cable in front of a simulated ESP32; see Cable. cable(): nobody is there."""
+    cables = []
+
+    def make(sim=None):
+        cables.append(Cable(sim))
+        return cables[-1]
+    yield make
+    for c in cables:
+        c.close()

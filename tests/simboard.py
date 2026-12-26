@@ -2,12 +2,16 @@
 
 See sim/sim_main.cpp for what is modelled and for the SIM_* settings.
 """
+import math
 import os
+import pty
+import select
 import shutil
 import signal
 import subprocess
 import threading
 import time
+import tty
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CPU_HZ = 240_000_000
@@ -78,3 +82,74 @@ class SimBoard:
             t.join(5)
         for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             pipe.close()
+
+
+class Cable:
+    """The USB side between the PC and a simulated ESP32, where things get lost or come late.
+    Without an ESP32, nobody answers. Open `port` instead of the ESP32's own."""
+
+    def __init__(self, sim=None):
+        self._pc, self._other = pty.openpty()       # the other end stays open, so the port never hangs up
+        tty.setraw(self._other)
+        os.set_blocking(self._pc, False)
+        self.port = os.ttyname(self._other)
+        self._esp = os.open(sim.port, os.O_RDWR | os.O_NOCTTY) if sim else None
+        self.requests = []                  # when the PC sent a request for control mode
+        self.cut = sim is None              # what the PC sends gets lost, as while the ESP32 starts
+        self.delay = 0.0                    # s, for all that the ESP32 sends. math.inf: until this changes
+        self._held = []                     # (when, what) the ESP32 sent that isn't passed on yet
+        self._lock = threading.Lock()
+        self._over = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @property
+    def held(self) -> bytes:
+        """What the ESP32 sent that isn't passed on yet."""
+        with self._lock:
+            return b"".join(data for _, data in self._held)
+
+    def say(self, data):
+        """The PC gets this, as if the ESP32 had sent it. What doesn't fit is lost."""
+        try:
+            os.write(self._pc, data)
+        except BlockingIOError:
+            pass
+
+    def let_a_line_through(self):
+        """Pass on the first line of what is held up."""
+        with self._lock:
+            line, end, rest = b"".join(data for _, data in self._held).partition(b"\n")
+            assert end
+            os.write(self._pc, line + end)
+            self._held = [(time.monotonic(), rest)]
+
+    def _run(self):
+        ends = [self._pc] if self._esp is None else [self._pc, self._esp]
+        while not self._over.is_set():
+            for fd in select.select(ends, [], [], 0.002)[0]:
+                data = os.read(fd, 65536)
+                if fd == self._esp:
+                    with self._lock:
+                        self._held.append((time.monotonic(), data))
+                    continue
+                self.requests += [time.monotonic()] * data.count(b"\x1dc")
+                if not self.cut:
+                    os.write(self._esp, data)
+            with self._lock:
+                while self._held and self._held[0][0] + self.delay <= time.monotonic():
+                    at, data = self._held.pop(0)
+                    try:
+                        sent = os.write(self._pc, data)
+                    except BlockingIOError:         # nobody reads just now
+                        sent = 0
+                    if sent < len(data):
+                        self._held.insert(0, (at, data[sent:]))
+                        break
+
+    def close(self):
+        self._over.set()
+        self._thread.join(5)
+        for fd in (self._pc, self._other, self._esp):
+            if fd is not None:
+                os.close(fd)

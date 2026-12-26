@@ -1,6 +1,9 @@
 """Talk to the ESP32 UART kit firmware over USB serial."""
 from __future__ import annotations
 
+import itertools
+import math
+import re
 import threading
 import time
 
@@ -11,11 +14,14 @@ from .port import ESC, PC_BAUD, PacedWriter, open_port, settle
 from .signal import Capture
 
 
-# The firmware's answers to Ctrl+] c, in bridge mode and in control mode.
-SYNC_REPLIES = (b"#UARTKIT READY", b"#ERR unknown command C")
+# The firmware's answers to requests for control mode, see Kit._sync().
+SYNC_REPLY = re.compile(rb"#UARTKIT READY|#ERR unknown command [C0-9]+$")
+_request_numbers = itertools.cycle(range(10))       # goes on in the next Kit: an answer may come that late
+ASK_AGAIN = 0.5             # s without an answer. While the ESP32 starts, requests get lost
+ANSWER_TIME = 0.3           # s that the last request leaves for its answer
 
 
-class KitError(Exception):
+class KitError(RuntimeError):
     pass
 
 
@@ -33,9 +39,10 @@ class Kit:
     reset would also put junk on the device's RX line).
     """
 
-    def __init__(self, port: str):
-        self.port = port
-        self.ser = open_port(port)
+    def __init__(self, port: str | serial.Serial):
+        """port: its name, or the port from open_port()."""
+        self.ser = open_port(port) if isinstance(port, str) else port
+        self.port = self.ser.port
         self._buf = b""
         self.mode = "unknown"                 # or "control", "bridge"
         self.info: dict[str, str] = {}
@@ -90,7 +97,7 @@ class Kit:
             line = self._read_line(max(0.0, deadline - time.time()))
             if line is None:
                 return None
-            if line.startswith(b"#") and not line.startswith(SYNC_REPLIES):
+            if line.startswith(b"#") and not SYNC_REPLY.match(line):
                 return line[1:].decode("ascii", "replace")
 
     def _reply(self, timeout: float = 2.0) -> str:
@@ -106,19 +113,35 @@ class Kit:
         """Get the firmware into control mode, whatever mode it is in.
 
         Bridge mode: Ctrl+] c switches. Control mode: "c" is an unknown command,
-        which is harmless. Nothing reaches the device either way.
+        which is harmless. Nothing reaches the device either way. While the ESP32
+        starts, the request gets lost, so it is repeated until an answer comes.
+
+        A number follows the c, and the firmware's answer ("unknown command 7", or
+        C7 if it was in control mode already) repeats it. So a late answer to an
+        earlier request doesn't count. If it did, and the ESP32 was restarted
+        meanwhile, our next command would go to the device. One digit only: if the
+        ESP32 starts to listen in the middle of a request, the device gets the rest.
         """
-        self.ser.write(ESC + b"c\n")
-        deadline = time.time() + timeout
+        now = time.monotonic()
+        ask_at, deadline = now, now + timeout
+        answers = []
         while True:
-            line = self._read_line(max(0.0, deadline - time.time()))
-            if line is None:
+            if now >= ask_at:
+                number = next(_request_numbers)
+                self.ser.write(ESC + b"c%d\n" % number)
+                answers += [b"#ERR unknown command %d" % number, b"#ERR unknown command C%d" % number]
+                ask_at = now + ASK_AGAIN
+                if ask_at > deadline - ANSWER_TIME:
+                    ask_at = math.inf
+            line = self._read_line(max(0.0, min(ask_at, deadline) - now))
+            if line in answers:
+                self.mode = "control"
+                return
+            now = time.monotonic()
+            if line is None and now >= deadline:
                 self.mode = "unknown"
                 raise KitError("the ESP32 didn't answer. Is the UART kit v2 firmware flashed? "
                                "(tools/flash.sh)")
-            if line.startswith(SYNC_REPLIES):
-                self.mode = "control"
-                return
 
     def command(self, line: str, timeout: float = 2.0) -> str:
         # If the ESP32 was reset since the last command it is back in bridge
@@ -223,3 +246,14 @@ class Kit:
         """Send more of what write() was given, as fast as the device takes it.
         Returns the number of bytes still to be sent."""
         return self._tx.pump()
+
+
+def ensure_bridge(ser: serial.Serial) -> str:
+    """Put the firmware in bridge mode, clear any replayed data, and return
+    the bridge settings (e.g. '57600 8N1'). Nothing is sent to the device."""
+    kit = Kit(ser)
+    kit.enter_control()
+    settings = kit.status()
+    kit.bridge()
+    settle(ser)
+    return settings

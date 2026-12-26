@@ -67,6 +67,13 @@ def type_line(app, w, text):
     spin(app, 0.1)
 
 
+def test_connecting_while_the_esp32_is_still_starting(app, window, warnings, board):
+    b = board(boot=0.7)                     # what is sent before that is lost
+    w = window(b.port)
+    assert "Connected: firmware v2.1" in w.conn_label.text() and warnings == []
+    assert bytes(b.received) == b""
+
+
 def test_disconnecting_from_the_terminal_sends_nothing_to_the_device(app, window, board):
     b = board()
     w = window(b.port, gui.TERMINAL_TAB)

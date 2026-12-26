@@ -6,8 +6,8 @@ import pytest
 
 from simboard import wait_for, write_wave
 from uartkit.decode import decode, frames_to_bytes
-from uartkit.device import Kit, KitError
-from uartkit.port import ensure_bridge, open_port
+from uartkit.device import Kit, KitError, ensure_bridge
+from uartkit.port import open_port
 from uartkit.signal import Channel, synthesize
 
 TEXT = b"U-Boot 1.1.3 (Jul 29 2015)\r\nBoard: Ralink APSoC DRAM: 64 MB\r\n"

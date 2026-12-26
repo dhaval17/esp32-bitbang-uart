@@ -68,7 +68,8 @@ def cmd_analyze(args):
 
 
 def cmd_bridge(args):
-    from .port import PortInUse, ensure_bridge, open_port
+    from .device import ensure_bridge
+    from .port import PortInUse, open_port
     try:
         ser = open_port(args.port)
     except PortInUse as e:

@@ -20,7 +20,8 @@ except ImportError:
     sys.exit("pyserial is missing: pip install pyserial")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from uartkit.port import ensure_bridge, open_port  # noqa: E402
+from uartkit.device import ensure_bridge  # noqa: E402
+from uartkit.port import open_port  # noqa: E402
 
 
 def main():

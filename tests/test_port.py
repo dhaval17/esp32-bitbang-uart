@@ -1,17 +1,27 @@
 """Opening the port, leaving it, and the command-line tools that use it."""
+import math
 import os
+import re
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
+import serial
 
-from simboard import write_wave
-from uartkit.device import Kit
-from uartkit.port import PortInUse, open_port
+from simboard import wait_for, write_wave
+from uartkit import device
+from uartkit.decode import decode, frames_to_bytes
+from uartkit.device import Kit, KitError
+from uartkit.port import PC_BAUD, PortInUse, open_port, settle
 from uartkit.signal import Channel, synthesize
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 TEXT = b"U-Boot 1.1.3 (Jul 29 2015)\r\nBoard: Ralink APSoC DRAM: 64 MB\r\n" * 3
+
+TOOLS = [("tools/capture.py", "PORT", "--seconds", "1", "-o", os.devnull), ("tools/send.py", "PORT", "id"),
+         ("-m", "uartkit", "bridge", "PORT")]
 
 
 def run(*args, **env):
@@ -29,11 +39,7 @@ def test_a_second_program_cannot_share_the_port(board):
     open_port(b.port).close()
 
 
-@pytest.mark.parametrize("args", [
-    ("tools/capture.py", "PORT", "--seconds", "1", "-o", os.devnull),
-    ("tools/send.py", "PORT", "id"),
-    ("-m", "uartkit", "bridge", "PORT"),
-])
+@pytest.mark.parametrize("args", TOOLS)
 def test_tools_explain_a_busy_port(board, args):
     b = board()
     s = open_port(b.port)
@@ -72,16 +78,235 @@ def test_leaving_bridge_mode_alone_sends_nothing(board):
     assert bytes(b.received) == b""
 
 
-def test_detect_does_not_type_into_a_device_when_the_kit_never_answered(tmp_path):
+# ---- requests that get lost, and answers that come late ----
+
+@pytest.mark.parametrize("wait,requests", [(0.7, 1), (0.9, 2), (1.2, 2), (1.4, 3)])
+def test_the_last_request_leaves_time_for_its_answer(cable, wait, requests):
+    c = cable()
+    k = Kit(c.port)
+    begin = time.monotonic()
+    with pytest.raises(KitError, match="didn't answer"):
+        k.enter_control(wait)
+    assert wait <= time.monotonic() - begin < wait + 0.4
+    k.close()
+    assert len(c.requests) == requests
+
+
+def test_lines_that_keep_coming_bring_no_more_requests(cable):
+    # The device's output, or old data that the USB adapter repeats (see uartkit/port.py).
+    c = cable()
+    k = Kit(c.port)
+    over = threading.Event()
+
+    def talk():
+        while not over.is_set():
+            c.say(b"x\n" * 2000)
+    talking = threading.Thread(target=talk)
+    talking.start()
+    begin = time.monotonic()
+    with pytest.raises(KitError, match="didn't answer"):
+        k.enter_control(0.9)
+    took = time.monotonic() - begin
+    over.set()
+    talking.join()
+    k.close()
+    assert len(c.requests) == 2 and took < 1.4
+
+
+@pytest.fixture
+def late(board, cable, monkeypatch):
+    """late(...) connects to an ESP32 whose answers take longer than the Kit waits before it asks again.
+    So the answer to the second request comes after the pause that follows the first one's."""
+    kits = []
+
+    def make(**settings):
+        monkeypatch.setattr(device, "ASK_AGAIN", 0.2)
+        b = board(**settings)
+        c = cable(b)
+        c.delay = 0.3
+        kits.append(Kit(c.port))
+        assert "uartkit" in kits[-1].enter_control()
+        assert len(c.requests) >= 3         # for the first one and HELLO: so one was repeated
+        return b, c, kits[-1]
+    yield make
+    for k in kits:
+        k.close()
+
+
+def test_late_answers_do_not_spoil_the_next_commands(late, tmp_path):
+    b, c, k = late(wave=write_wave(tmp_path / "w", {16: synthesize(TEXT, 57600)}))
+    assert k.status() == "115200 8N1"
+    assert k.set_uart(57600) == "57600 8N1"
+    capture = k.capture([16], ms=1000, wait_ms=1000)
+    assert frames_to_bytes(decode(capture.channels[0], 57600)) == TEXT
+    k.bridge()
+    b.device_sends(b"login: ")
+    assert wait_for(lambda: k.ser.in_waiting)
+    assert k.read_available() == b"login: "         # no late answer among the device's output
+    assert bytes(b.received) == b""
+
+
+def test_cancel_works_while_answers_come_late(late):
+    b, c, k = late(realtime=1)
+    threading.Timer(1.0, k.cancel).start()
+    begin = time.monotonic()
+    with pytest.raises(KitError, match="cancelled"):
+        k.capture([16], wait_ms=20000)
+    assert time.monotonic() - begin < 3
+    assert k.status() == "115200 8N1"
+    k.bridge()
+    assert bytes(b.received) == b""
+
+
+def test_a_late_answer_does_not_count_when_the_esp32_was_restarted(board, cable, monkeypatch):
+    # It is in bridge mode then. If our request was lost while it started, a command would go to the device.
+    b = board()
+    c = cable(b)
+    k = Kit(c.port)
+    k.enter_control()                       # in control mode each answer is one line
+    asked_before_hello = []
+    monkeypatch.setattr(device, "settle", lambda ser: (settle(ser), asked_before_hello.append(len(c.requests))))
+    c.delay, before = math.inf, len(c.requests)
+    connecting = threading.Thread(target=k.enter_control, args=(5,))
+    connecting.start()
+    assert wait_for(lambda: len(c.requests) >= before + 2 and c.held.count(b"\n") >= 2)
+    c.cut = True
+    b.reset()
+    c.let_a_line_through()                  # the answer to the first request
+    assert wait_for(lambda: asked_before_hello and len(c.requests) > asked_before_hello[0])
+    c.cut = False                           # it has started, too late for the request before HELLO
+    c.delay = 0                             # here is the answer to the second request
+    connecting.join(5)
+    assert not connecting.is_alive() and bytes(b.received) == b""
+    assert k.mode == "control" and k.status() == "115200 8N1"
+    k.close()
+    assert bytes(b.received) == b""
+
+
+def test_late_answers_to_the_last_connection_do_not_count_either(board, cable):
+    # As above, but the port was closed and opened again before the answers come.
+    b = board()
+    c = cable(b)
+    k = Kit(c.port)
+    k.enter_control()                       # in control mode each answer is one line
+    k.close()
+    c.delay = math.inf
+    k = Kit(c.port)
+    with pytest.raises(KitError, match="didn't answer"):
+        k.enter_control(0.9)                # two requests
+    k.close()
+    assert wait_for(lambda: c.held.count(b"\n") == 2)
+    c.cut = True
+    b.reset()
+    k = Kit(c.port)
+    before = len(c.requests)
+    connecting = threading.Thread(target=k.enter_control, args=(5,))
+    connecting.start()
+    assert wait_for(lambda: len(c.requests) > before)
+    c.let_a_line_through()
+    assert wait_for(lambda: len(c.requests) > before + 1)
+    c.cut, c.delay = False, 0
+    connecting.join(5)
+    assert not connecting.is_alive() and bytes(b.received) == b""
+    assert k.mode == "control" and k.status() == "115200 8N1"
+    k.close()
+    assert bytes(b.received) == b""
+
+
+def test_a_request_right_after_going_back_to_bridge_mode(board):
+    b = board()
+    k = Kit(b.port)
+    for _ in range(5):
+        k.enter_control()
+        k.ser.write(b"BRIDGE\n")            # what release() sends, and nobody waits for the answer
+    assert k.status() == "115200 8N1"
+    k.bridge()
+    k.write(b"ls\n")
+    assert wait_for(lambda: b.received)
+    k.close()
+    assert bytes(b.received) == b"ls\n"
+
+
+# ---- opening the port ----
+
+def test_the_speed_is_right_after_plugging_in(board, monkeypatch):
+    # A CP2102 that was just plugged in and receives data can miss the first speed it is given: seen on a real board.
+    # What we send then reaches the device as garbage. Setting a speed that is set already does nothing (Linux).
+    class JustPluggedIn(serial.Serial):
+        told, chip, sent_wrongly = [9600], 9600, b""        # what Linux and the USB chip think
+
+        def _reconfigure_port(self, *args, **kwargs):
+            super()._reconfigure_port(*args, **kwargs)
+            if self._baudrate != self.told[-1]:
+                self.told.append(self._baudrate)
+                self.chip = self._baudrate if len(self.told) > 2 else self.chip
+
+        def write(self, data):
+            self.sent_wrongly += data if self.chip != PC_BAUD else b""
+            return super().write(data)
+    b = board()
+    monkeypatch.setattr(serial, "Serial", JustPluggedIn)
+    s = open_port(b.port)
+    assert s.chip == s.baudrate == PC_BAUD
+    s.close()
+    k = Kit(b.port)
+    assert k.enter_control()["rx"] == "16" and k.ser.sent_wrongly == b""
+    k.close()
+
+
+def test_a_port_that_breaks_while_it_is_opened_is_closed_again(board, monkeypatch):
+    b, opened = board(), []
+
+    class Unplugged(serial.Serial):
+        def _reconfigure_port(self, *args, **kwargs):
+            if opened:
+                raise serial.SerialException("unplugged")
+            opened.append(self)
+            super()._reconfigure_port(*args, **kwargs)
+    monkeypatch.setattr(serial, "Serial", Unplugged)
+    with pytest.raises(serial.SerialException, match="unplugged"):
+        open_port(b.port)
+    assert not opened[0].is_open
+
+
+def test_connecting_to_a_board_that_is_still_starting(board):
+    b = board(boot=0.7)                     # what is sent before that is lost
+    begin = time.monotonic()
+    k = Kit(b.port)
+    assert k.enter_control()["rx"] == "16"
+    assert 0.4 < time.monotonic() - begin < 1.5
+    k.bridge()
+    k.close()
+    assert bytes(b.received) == b""
+
+
+def test_detect_works_while_the_board_is_still_starting(board, tmp_path):
+    b = board(boot=1.2, wave=write_wave(tmp_path / "w", {16: synthesize(TEXT, 57600)}))
+    r = run("-m", "uartkit", "detect", b.port, "--seconds", "1")
+    assert r.returncode == 0 and "57600 baud 8N1" in r.stdout, r.stderr
+    assert bytes(b.received) == b""
+
+
+@pytest.mark.parametrize("args,typed", zip(TOOLS, (b"", b"id\n", b"")))
+def test_tools_wait_for_a_board_that_is_still_starting(board, args, typed):
+    b = board(boot=1.5)                     # what is sent before that is lost
+    r = run(*[b.port if a == "PORT" else a for a in args])
+    assert r.returncode == 0, r.stderr
+    wait_for(lambda: len(b.received) >= len(typed))
+    assert bytes(b.received) == typed
+
+
+@pytest.mark.parametrize("args", [("-m", "uartkit", "detect", "PORT"), *TOOLS])
+def test_nothing_is_typed_into_a_device_when_the_kit_never_answered(args):
     # A pseudo-terminal with nothing behind it: any plain text we send would
     # reach whatever is connected there.
     import pty
     import tty
     master, slave = pty.openpty()
     tty.setraw(slave)
-    r = run("-m", "uartkit", "detect", os.ttyname(slave))
-    assert r.returncode != 0
-    assert b"BRIDGE" not in os.read(master, 4096)
+    r = run(*[os.ttyname(slave) if a == "PORT" else a for a in args])
+    assert r.returncode != 0 and "didn't answer" in r.stderr
+    assert re.fullmatch(rb"(\x1dc\d\n)+", os.read(master, 4096))
 
 
 def test_apply_says_so_when_it_applied_nothing(board, tmp_path):
@@ -110,7 +335,6 @@ def test_detect_names_the_pin_that_filled_the_buffer(board, tmp_path):
 
 @pytest.mark.parametrize("tool", ["capture", "send"])
 def test_unreadable_bytes_do_not_stop_a_tool_with_a_legacy_output_encoding(board, tmp_path, tool):
-    import threading
     b = board()
     threading.Timer(0.9, b.device_sends, [b"bad \xff\xfe bytes\n"]).start()
     threading.Timer(1.3, b.device_sends, [b"later line\n"]).start()

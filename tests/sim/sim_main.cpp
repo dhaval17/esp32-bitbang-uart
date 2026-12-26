@@ -14,6 +14,7 @@
 //   SIM_PACE=1    both UARTs run at their real speed (default: instant)
 //   SIM_SPEED=N   clock speed outside captures (default 1)
 //   SIM_REALTIME=1  captures take real time (default: as fast as possible)
+//   SIM_BOOT=S    starting takes S seconds, and what the PC sends meanwhile is lost
 #include "Arduino.h"
 
 #include <atomic>
@@ -168,9 +169,18 @@ void pinMode(int pin, int) { if (pin == SOC_RX0 || pin == SOC_TX0) ports[0].baud
 // ---------------------------------------------------------------------------
 #include "uart_bridge.ino"
 
+static void boot(double seconds) {            // nobody listens yet
+  uint8_t lost[64];
+  for (double end = wall() + seconds; wall() < end;) {
+    pollfd f = {ptyFd, POLLIN, 0};
+    if (::poll(&f, 1, 5) > 0 && ::read(ptyFd, lost, sizeof(lost)) <= 0) usleep(1000);
+  }
+}
+
 static void runFirmware() {
   prctl(PR_SET_PDEATHSIG, SIGKILL);
   signal(SIGUSR1, SIG_DFL);
+  if (const char *s = getenv("SIM_BOOT")) boot(atof(s));
   loadWave(getenv("SIM_WAVE"));
   ports[0].inFd = ports[0].outFd = ptyFd;
   ports[1].inFd = 0; ports[1].outFd = 1;
