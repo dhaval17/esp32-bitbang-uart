@@ -19,7 +19,7 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets   # works with PyQt6, PySide6 or PyQt5
 
-Qt, QThread, QTimer, Signal = QtCore.Qt, QtCore.QThread, QtCore.QTimer, QtCore.Signal
+Qt, QThread, QTimer = QtCore.Qt, QtCore.QThread, QtCore.QTimer
 QFont, QFontDatabase, QTextCursor = QtGui.QFont, QtGui.QFontDatabase, QtGui.QTextCursor
 (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
  QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -33,6 +33,7 @@ QFont, QFontDatabase, QTextCursor = QtGui.QFont, QtGui.QFontDatabase, QtGui.QTex
 from .decode import FrameFormat, decode
 from .detect import STANDARD_BAUDS, PinReport, detect
 from .device import Kit, list_ports
+from .port import PC_BAUD
 from .signal import Capture
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -40,22 +41,24 @@ ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 DETECT_TAB, TERMINAL_TAB = 0, 1
 TRACE_COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b"]
 MAX_LABELS = 400
+MIN_BAUD, MAX_BAUD = 300, 5000000      # what the firmware accepts
 
 
 class Task(QThread):
-    """Runs a blocking function off the GUI thread."""
-    done = Signal(object)
-    failed = Signal(str)
+    """Runs a blocking function off the GUI thread. When `finished` is emitted,
+    either `result` or `error` is set."""
 
     def __init__(self, fn, parent=None):
         super().__init__(parent)
         self.fn = fn
+        self.result = None
+        self.error: str | None = None
 
     def run(self):
         try:
-            self.done.emit(self.fn())
+            self.result = self.fn()
         except Exception as e:                       # shown to the user
-            self.failed.emit(str(e) or e.__class__.__name__)
+            self.error = str(e) or e.__class__.__name__
 
 
 def mono_font() -> QFont:
@@ -266,30 +269,34 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ helpers
     def busy(self) -> bool:
-        return self.task is not None and self.task.isRunning()
+        return self.task is not None
 
     def run_task(self, fn, on_done, message: str, show_progress=False):
         if self.busy():
             return
         self.statusBar().showMessage(message)
         self.progress.setVisible(show_progress)
-        self.task = Task(fn, self)
+        task = self.task = Task(fn, self)
 
-        def finished(result):
+        def finished():
+            task.wait()
+            task.deleteLater()
+            if self.task is not task:           # the window was closed meanwhile
+                return
+            self.task = None                    # from here on, the next task can start
             self.progress.setVisible(False)
-            on_done(result)
+            if task.error is None:
+                on_done(task.result)
+                self.sync_mode()
+            else:
+                self.statusBar().showMessage(f"Error: {task.error}")
+                QMessageBox.warning(self, "UART Kit", task.error)
+                if self.kit and self.kit.mode != "unknown":     # else it isn't answering: don't insist
+                    self.sync_mode()
             self.update_enabled()
 
-        def failed(err):
-            self.progress.setVisible(False)
-            self.statusBar().showMessage(f"Error: {err}")
-            QMessageBox.warning(self, "UART Kit", err)
-            self.update_enabled()
-
-        self.task.done.connect(finished)
-        self.task.failed.connect(failed)
-        self.task.finished.connect(self.update_enabled)
-        self.task.start()
+        task.finished.connect(finished)
+        task.start()
         self.update_enabled()
 
     def update_enabled(self):
@@ -345,8 +352,6 @@ class MainWindow(QMainWindow):
                                     f"device TX → GPIO{info.get('rx', '?')}, device RX ← GPIO{info.get('tx', '?')}")
             self.set_terminal_fields(status)
             self.statusBar().showMessage(f"Connected to {port}. Device UART: {status}")
-            if self.tabs.currentIndex() == TERMINAL_TAB:
-                self.go_bridge()
 
         self.run_task(work, done, f"Connecting to {port}…")
 
@@ -354,42 +359,42 @@ class MainWindow(QMainWindow):
         self.poll_timer.stop()
         kit, self.kit = self.kit, None
         if kit:
-            try:
-                kit.bridge()            # leave the firmware usable by terminal tools
-            except Exception:
-                pass
-            kit.close()
+            kit.release()
         self.conn_label.setText("")
         self.statusBar().showMessage("Disconnected.")
         self.update_enabled()
 
     def closeEvent(self, event):
         if self.task is not None:
-            self.task.wait(3000)
+            self.hide()                         # stopping can take a moment
+            task, self.task = self.task, None
+            if self.kit:
+                self.kit.cancel()
+            task.wait()                         # two threads must not use the port at once
         self.disconnect_kit()
         super().closeEvent(event)
 
     # --------------------------------------------------------------- modes
     def on_tab_changed(self, idx):
+        self.sync_mode()
+
+    def sync_mode(self):
+        """Put the firmware in the mode the open tab needs. While a task is
+        running this does nothing; it is called again when the task ends."""
         if not self.kit or self.busy():
             return
-        if idx == TERMINAL_TAB:
+        if self.tabs.currentIndex() == TERMINAL_TAB:
             self.go_bridge()
         else:
             self.go_control()
 
-    def go_bridge(self, after=None):
+    def go_bridge(self):
         if self.kit.mode == "bridge":
             self.poll_timer.start()
             return
-
-        def done(_):
-            self.poll_timer.start()
-            self.statusBar().showMessage(f"Terminal: device UART {self.terminal_settings_text()}")
-            if after:
-                after()
-
-        self.run_task(self.kit.bridge, done, "Switching to terminal…")
+        self.run_task(self.kit.bridge,
+                      lambda _: self.statusBar().showMessage(f"Terminal: device UART {self.terminal_settings_text()}"),
+                      "Switching to terminal…")
 
     def go_control(self):
         self.poll_timer.stop()
@@ -428,10 +433,12 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Load capture", "", "UART kit captures (*.json);;All files (*)")
         if not path:
             return
-        self.run_task(lambda: (Capture.load(path), None),
-                      lambda res: self.run_task(lambda: (res[0], detect(res[0])),
-                                                lambda r: self.show_results(*r), "Analyzing…"),
-                      f"Loading {path}…")
+
+        def work():
+            cap = Capture.load(path)
+            return cap, detect(cap)
+
+        self.run_task(work, lambda res: self.show_results(*res), f"Loading {path}…")
 
     def save_capture(self):
         if not self.capture:
@@ -464,13 +471,15 @@ class MainWindow(QMainWindow):
                 if col == 10 and b:
                     item.setForeground(pg.mkColor({"high": "#1a7f37", "medium": "#9a6700"}.get(rep.confidence, "#cf222e")))
                 self.table.setItem(row, col, item)
-        best_row = max(range(len(reports)), key=lambda i: (reports[i].best is not None,
+        # A note next to a result means it's probably not a UART (a clock, say).
+        best_row = max(range(len(reports)), key=lambda i: (reports[i].best is not None, not reports[i].note,
                                                            -(reports[i].best.score if reports[i].best else 0)),
                        default=0)
         self.table.selectRow(best_row)
         n = len(cap.ts)
         self.statusBar().showMessage(f"Captured {n} edges over {cap.duration:.2f} s on pins {cap.pins}"
-                                     + (f", {cap.gaps} blind gaps" if cap.gaps else ""))
+                                     + (f", {cap.gaps} blind gaps" if cap.gaps else "")
+                                     + (". Recording stopped there because its buffer was full." if cap.full else ""))
         self.on_pin_selected()
         self.update_enabled()
 
@@ -489,7 +498,8 @@ class MainWindow(QMainWindow):
             b = rep.best
             self.result_label.setText(
                 f"<b>GPIO{rep.pin}: {rep.baud} baud, {b.fmt}, "
-                f"{'inverted' if b.invert else 'normal'} polarity</b> — confidence {rep.confidence}")
+                f"{'inverted' if b.invert else 'normal'} polarity</b> — confidence {rep.confidence}"
+                f"{': ' + rep.note if rep.note else ''}")
             alts = ", ".join(f"{c.label} ({c.score:.2f})" for c in rep.candidates[1:5])
             self.alt_label.setText(f"Score {b.score:.3f} (lower is better). Runners-up: {alts}")
             self.preview.setPlainText(rep.preview)
@@ -579,6 +589,9 @@ class MainWindow(QMainWindow):
         except ValueError:
             QMessageBox.warning(self, "UART Kit", "Baud must be a number.")
             return
+        if not MIN_BAUD <= baud <= MAX_BAUD:
+            QMessageBox.warning(self, "UART Kit", f"Baud must be between {MIN_BAUD} and {MAX_BAUD}.")
+            return
         data, parity = int(self.data_combo.currentText()), self.parity_combo.currentText()
         stop, invert = int(self.stop_combo.currentText()), self.invert_check.isChecked()
         kit = self.kit
@@ -593,7 +606,8 @@ class MainWindow(QMainWindow):
 
         def done(result):
             self.term_note(f"device UART set to {result}")
-            self.poll_timer.start()
+            if baud > PC_BAUD:
+                self.term_note(f"this is faster than the ESP32's USB link ({PC_BAUD}): long output will have holes")
             self.statusBar().showMessage(f"Terminal: device UART {result}")
             if then_terminal and self.tabs.currentIndex() != TERMINAL_TAB:
                 self.tabs.blockSignals(True)
@@ -620,9 +634,10 @@ class MainWindow(QMainWindow):
             return
         try:
             data = self.kit.read_available()
+            self.kit.pump()                     # the rest of a long send
         except Exception as e:
             self.poll_timer.stop()
-            self.statusBar().showMessage(f"Read error: {e}")
+            self.statusBar().showMessage(f"Serial port error: {e}")
             return
         if not data:
             return
@@ -633,23 +648,27 @@ class MainWindow(QMainWindow):
             text = ANSI.sub("", data.decode("utf-8", "replace")).replace("\r", "")
         self.append_term(text)
 
-    def send_bytes(self, data: bytes):
-        if not self.kit or self.kit.mode != "bridge":
-            return
-        self.kit.write(data)
+    def send_bytes(self, data: bytes) -> bool:
+        if not self.kit or self.busy() or self.kit.mode != "bridge":
+            self.statusBar().showMessage("Not sent: the terminal isn't connected to the device right now.")
+            return False
+        try:
+            self.kit.write(data)
+        except Exception as e:
+            self.statusBar().showMessage(f"Not sent: {e}")
+            return False
         self.tx_count += len(data)
+        return True
 
     def send_line(self):
-        if not self.kit:
-            return
         eol = {"LF": b"\n", "CR": b"\r", "CRLF": b"\r\n", "none": b""}[self.eol_combo.currentText()]
-        self.send_bytes(self.input.text().encode() + eol)
-        self.input.clear()
+        if self.send_bytes(self.input.text().encode() + eol):
+            self.input.clear()
 
     def save_log(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save terminal log", "terminal.log", "Text (*.log *.txt)")
         if path:
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(self.term.toPlainText())
             self.statusBar().showMessage(f"Saved {path}")
 

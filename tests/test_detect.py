@@ -2,10 +2,12 @@
 
 Run:  python3 -m pytest tests
 """
+from bisect import bisect_left, bisect_right
+
 import pytest
 
 from uartkit.decode import FrameFormat, decode, frames_to_bytes
-from uartkit.detect import detect_channel
+from uartkit.detect import detect, detect_channel
 from uartkit.signal import Capture, Channel, synthesize
 
 BOOT_LOG = (b"U-Boot 1.1.3 (Jul 29 2015)\r\nBoard: Ralink APSoC DRAM: 64 MB\r\n"
@@ -120,3 +122,96 @@ def test_capture_records_round_trip(tmp_path):
     assert rep16.baud == 9600 and b"hello world" in frames_to_bytes(
         decode(cap2.channels[0], 9600, rep16.best.fmt))
     assert not rep4.active
+
+
+def with_pauses(ch, blind=0.0012, period=0.150):
+    """What the firmware records: blind for about 1 ms after every 150 ms."""
+    start, out = ch.times[0], Channel(ch.pin, ch.init, end=ch.end)
+    t = start + period + blind
+    while t < ch.end:
+        out.resyncs.append(t)
+        t += period + blind
+    events = [(tt, lv) for tt, lv in zip(ch.times, ch.levels)
+              if (tt - start) % (period + blind) < period]
+    events += [(r, ch.level_at(r)) for r in out.resyncs]        # the level when it looks again
+    level = ch.init
+    for tt, lv in sorted(events):
+        if lv != level:
+            out.times.append(tt)
+            out.levels.append(lv)
+            level = lv
+    return out
+
+
+@pytest.mark.parametrize("baud,fmt,invert,share", [
+    (300, "8N1", False, 0.95), (600, "8N1", False, 0.7), (1200, "8N1", False, 0.8),
+    (9600, "8N1", False, 0.9), (57600, "8N1", False, 0.95), (57600, "8N1", True, 0.95),
+    (115200, "7E1", False, 0.95), (460800, "8N1", False, 0.95),
+])
+def test_stream_without_pauses_decodes_to_the_end(baud, fmt, invert, share):
+    f = FrameFormat.parse(fmt)
+    n = min(int(3 * baud / f.bits), 4000)
+    text = (BOOT_LOG * 40)[:n]
+    ch = with_pauses(synthesize(text, baud, f.data, f.parity, f.stop, invert, idle_bits=(0, 0), **POLL))
+    rep = detect_channel(ch)
+    assert rep.baud == baud and str(rep.best.fmt) == fmt and rep.invert == invert
+    frames = decode(ch, baud, f, invert)
+    right = sum(fr.value == text[round((fr.t - 0.001) * baud / f.bits)] for fr in frames)
+    assert len(frames) >= share * n
+    assert right >= 0.98 * len(frames)
+
+
+@pytest.mark.parametrize("line_gap", [0.0, 0.004])
+@pytest.mark.parametrize("baud", [9600, 57600, 460800])
+def test_characters_recorded_before_a_pause_are_kept(baud, line_gap):
+    lead_in, span = 0.001, 10 / baud
+    text = (BOOT_LOG * 30)[:int(0.7 * baud / 10)]
+    ch = synthesize(text, baud, idle_bits=(0, 0), burst_gap=line_gap, lead_in=lead_in)
+    starts, t = [], lead_in
+    for c in text:
+        starts.append(t)
+        t += span + (line_gap if c == 0x0A else 0)
+    gappy = with_pauses(ch)
+    got = {}                                            # position in the text: decoded character
+    for f in decode(gappy, baud):
+        k = bisect_left(starts, f.t - span / 2)
+        assert abs(starts[k] - f.t) < 0.1 / baud and f.value == text[k], "a wrong character"
+        got[k] = f.value
+
+    checked = 0
+    for r in gappy.resyncs:
+        last_edge = max(e for e in gappy.times if e < r)
+        seen_until = max(last_edge, r - 0.0015)         # a pause lasts less than 1.5 ms
+        for k in range(bisect_left(starts, r - 0.006), bisect_right(starts, seen_until - span)):
+            checked += 1
+            assert k in got, f"lost a character that ended {(r - starts[k] - span) * 1000:.2f} ms before the marker"
+    assert checked
+
+
+def test_repeated_character_after_a_pause_is_not_guessed_wrong():
+    # Every alignment of "......" looks valid, so only certain frames may count.
+    ch = with_pauses(synthesize(b"." * 120, 600, idle_bits=(0, 3)))
+    assert {f.value for f in decode(ch, 600)} == {ord(".")}
+
+
+@pytest.mark.parametrize("high,low", [(1, 1), (1, 3), (9, 1), (1, 9)])
+def test_clock_or_pwm_is_not_called_a_uart(high, low):
+    times, levels, t = [], [], 0.0
+    for _ in range(2000):
+        for width, lv in ((high, 1), (low, 0)):
+            t += width / 9600
+            times.append(t)
+            levels.append(1 - lv)
+    rep = detect_channel(Channel(4, 1, times, levels, end=t))
+    assert rep.confidence in ("low", "none")
+    assert "clock or PWM" in rep.note and "clock or PWM" in rep.summary()
+
+
+def test_quiet_pin_in_a_full_capture_is_not_called_inactive(tmp_path):
+    n = 2000
+    cap = Capture.from_records(240e6, [16, 4], 0b01, [i * 1200 for i in range(n)],
+                               [0b01 | (i % 2) << 1 for i in range(1, n + 1)], full=True)
+    cap.save(tmp_path / "c.json")
+    rep = detect(Capture.load(tmp_path / "c.json"))[0]
+    assert "no activity" not in rep.note
+    assert "nothing in the first 0.01 s" in rep.note and "GPIO4" in rep.note

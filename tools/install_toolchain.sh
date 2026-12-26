@@ -46,7 +46,7 @@ if "$CLI" core list 2>/dev/null | grep -q '^esp32:esp32 '; then
   exit 0
 fi
 
-[ -f "$HOME/.arduino15/arduino-cli.yaml" ] || "$CLI" config init >/dev/null
+"$CLI" config init >/dev/null 2>&1 || true      # fails if there is a config already: keep that one
 if ! "$CLI" config get board_manager.additional_urls 2>/dev/null | grep -q espressif; then
   "$CLI" config add board_manager.additional_urls "$ESP32_INDEX"
 fi

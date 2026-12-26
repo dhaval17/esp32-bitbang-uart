@@ -1,6 +1,7 @@
-"""Opening the ESP32's serial port safely.
+"""Opening the ESP32's serial port safely, and not sending faster than the
+device can take it.
 
-Two hazards, both seen on real hardware:
+Two hazards when opening, both seen on real hardware:
 
 1. Reset on open. Dev boards wire DTR/RTS to the ESP32's reset and boot pins.
    Linux turns both on when a port opens, which the board ignores, and
@@ -16,6 +17,8 @@ Two hazards, both seen on real hardware:
 """
 from __future__ import annotations
 
+import errno
+import sys
 import time
 
 import serial
@@ -24,8 +27,63 @@ PC_BAUD = 921600
 ESC = b"\x1d"
 
 
+class PortInUse(RuntimeError):
+    pass
+
+
 def open_port(port: str, timeout: float = 0.05) -> serial.Serial:
-    return serial.Serial(port, PC_BAUD, timeout=timeout)
+    """Open the port for this program only: two readers would each get part of
+    the data. Raises PortInUse if another program has it."""
+    try:
+        return serial.Serial(port, PC_BAUD, timeout=timeout, exclusive=True)
+    except serial.SerialException as e:
+        # Windows always opens ports exclusively and reports "access denied".
+        if (e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY)
+                or sys.platform == "win32" and "PermissionError" in str(e)):
+            raise PortInUse(f"{port} is in use by another program: close it (or click Disconnect "
+                            "in the UART Kit app) and try again.") from None
+        raise
+
+
+class PacedWriter:
+    """Sends to the device in bridge mode no faster than its UART passes data on.
+
+    USB is usually much faster than the device, and the ESP32 can only buffer a
+    few KB: anything beyond that would be lost. So keep only about a quarter of a
+    second's worth waiting inside the ESP32, and the rest here. Call pump()
+    regularly.
+    """
+    MAX_INSIDE = 2000           # fits the 2 KB buffer of firmware v2.0 too
+
+    def __init__(self, ser: serial.Serial, settings: str = "115200 8N1"):
+        self.ser = ser
+        self._queue = bytearray()
+        self._inside = 0.0      # estimated bytes waiting inside the ESP32
+        self._at = time.monotonic()
+        self.set_rate(settings)
+
+    def set_rate(self, settings: str):
+        """settings: as the firmware reports them, e.g. '57600 8N1'."""
+        baud, fmt = settings.split()[:2]
+        bits = 1 + int(fmt[0]) + (fmt[1] != "N") + int(fmt[2])
+        self.rate = 0.95 * int(baud) / bits         # bytes/s, a little under the real one
+        self.window = min(self.MAX_INSIDE, max(16, self.rate / 4))
+
+    def write(self, data: bytes) -> int:
+        self._queue += data
+        return self.pump()
+
+    def pump(self) -> int:
+        """Send what fits now. Returns the number of bytes still to be sent."""
+        now = time.monotonic()
+        self._inside = max(0.0, self._inside - (now - self._at) * self.rate)
+        self._at = now
+        n = min(len(self._queue), int(self.window - self._inside))
+        if n > 0:
+            self.ser.write(bytes(self._queue[:n]))
+            del self._queue[:n]
+            self._inside += n
+        return len(self._queue)
 
 
 def settle(ser: serial.Serial, quiet: float = 0.15, max_time: float = 3.0) -> int:

@@ -10,6 +10,8 @@ For each pin:
 4. Frame format: decode with every common format (7/8 data bits, N/E/O
    parity, 1/2 stop bits, both polarities) and score each by framing errors,
    parity errors and how much of the result is readable text.
+5. Sanity: a clock or PWM signal also decodes without errors, as the same byte
+   over and over. Say so instead of calling it a UART.
 """
 from __future__ import annotations
 
@@ -75,11 +77,21 @@ class PinReport:
         return (f"GPIO{self.pin}: {self.baud} baud {b.label}  "
                 f"(measured {self.baud_measured:.0f}, {self.baud_error:+.1%}; "
                 f"{b.frames} frames, framing err {b.framing_err:.1%}, parity err {b.parity_err:.1%}, "
-                f"{b.printable:.0%} text) confidence {self.confidence}")
+                f"{b.printable:.0%} text) confidence {self.confidence}"
+                f"{': ' + self.note if self.note else ''}")
 
 
 def detect(capture: Capture) -> list[PinReport]:
-    return [detect_channel(ch) for ch in capture.channels]
+    reports = [detect_channel(ch) for ch in capture.channels]
+    if capture.full:
+        # All pins share one buffer: a fast pin ends the recording for the others.
+        busiest = max(reports, key=lambda r: r.edges)
+        for rep in reports:
+            if not rep.active and rep is not busiest:
+                seen = f"only {rep.edges} edges" if rep.edges else "nothing"
+                rep.note = (f"{seen} in the first {capture.duration:.2f} s, then GPIO{busiest.pin} had filled "
+                            f"the recording; record GPIO{rep.pin} without GPIO{busiest.pin}")
+    return reports
 
 
 def detect_channel(ch: Channel) -> PinReport:
@@ -133,8 +145,27 @@ def detect_channel(ch: Channel) -> PinReport:
     else:
         rep.confidence = "low"
     rep.invert = best.invert
-    rep.preview = frames_to_text(decode(ch, rep.baud, best.fmt, best.invert), limit=4000)
+    frames = decode(ch, rep.baud, best.fmt, best.invert)
+    rep.preview = frames_to_text(frames, limit=4000)
+    if is_periodic(runs, T):
+        rep.confidence = "low"
+        rep.note = "a steady repeating signal, so probably a clock or PWM, not a UART"
+    elif len({f.value for f in frames}) == 1:
+        rep.confidence = "low"
+        rep.note = "every character is the same: a clock or PWM, or a device repeating one character"
     return rep
+
+
+def is_periodic(runs: list[tuple[float, int]], T: float) -> bool:
+    """True if nearly all HIGH pulses have one length and nearly all LOW ones too."""
+    for level in (0, 1):
+        d = sorted(x for x, lv in runs if lv == level)
+        if not d:
+            return False
+        middle = d[len(d) // 2]
+        if sum(abs(x - middle) < 0.25 * T for x in d) < 0.98 * len(d):
+            return False
+    return True
 
 
 def idle_level(runs: list[tuple[float, int]], T: float, fallback: int) -> tuple[int, bool]:

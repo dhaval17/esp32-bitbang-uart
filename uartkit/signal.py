@@ -61,10 +61,11 @@ class Capture:
     ts: list[int]                               # raw CPU-cycle timestamps (32-bit)
     lv: list[int]                               # raw level bytes
     channels: list[Channel] = field(default_factory=list)
+    full: bool = False                          # the buffer filled up, so recording ended early
 
     @classmethod
-    def from_records(cls, tick_hz, pins, init, ts, lv) -> "Capture":
-        cap = cls(float(tick_hz), list(pins), int(init), list(ts), list(lv))
+    def from_records(cls, tick_hz, pins, init, ts, lv, full=False) -> "Capture":
+        cap = cls(float(tick_hz), list(pins), int(init), list(ts), list(lv), full=bool(full))
         cap._build_channels()
         return cap
 
@@ -105,13 +106,13 @@ class Capture:
     def save(self, path: str):
         with open(path, "w") as f:
             json.dump({"format": "uartkit-capture-1", "tick_hz": self.tick_hz, "pins": self.pins,
-                       "init": self.init, "ts": self.ts, "lv": self.lv}, f)
+                       "init": self.init, "full": self.full, "ts": self.ts, "lv": self.lv}, f)
 
     @classmethod
     def load(cls, path: str) -> "Capture":
         with open(path) as f:
             d = json.load(f)
-        return cls.from_records(d["tick_hz"], d["pins"], d["init"], d["ts"], d["lv"])
+        return cls.from_records(d["tick_hz"], d["pins"], d["init"], d["ts"], d["lv"], d.get("full", False))
 
 
 # ---------------------------------------------------------------------------

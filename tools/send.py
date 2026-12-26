@@ -22,7 +22,7 @@ except ImportError:
     sys.exit("pyserial is missing: pip install pyserial")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from uartkit.port import ensure_bridge, open_port  # noqa: E402
+from uartkit.port import PacedWriter, ensure_bridge, open_port  # noqa: E402
 
 EOLS = {"lf": b"\n", "cr": b"\r", "crlf": b"\r\n"}
 
@@ -36,18 +36,22 @@ def main():
     ap.add_argument("--timeout", type=float, default=30, help="stop after this many seconds in total (default 30)")
     args = ap.parse_args()
 
-    s = open_port(args.port)
     try:
-        ensure_bridge(s)               # bridge mode, stale/replayed data cleared
+        s = open_port(args.port)
+        settings = ensure_bridge(s)    # bridge mode, stale/replayed data cleared
     except RuntimeError as e:
         sys.exit(str(e))
-    s.write(args.command.encode() + EOLS[args.eol])
+    sys.stdout.reconfigure(errors="replace")     # some encodings can't show every character
+    out = PacedWriter(s, settings)
+    out.write(args.command.encode() + EOLS[args.eol])
 
     start = last = time.time()
     try:
         while True:
             data = s.read(4096)
             now = time.time()
+            if out.pump():
+                last = now              # still sending
             if data:
                 last = now
                 sys.stdout.write(data.decode("utf-8", "replace").replace("\r", ""))

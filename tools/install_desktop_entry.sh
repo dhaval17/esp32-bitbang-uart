@@ -5,8 +5,9 @@
 #   tools/install_desktop_entry.sh --uninstall  # remove
 #
 # Writes ~/.local/share/applications/uartkit.desktop and the icon into
-# ~/.local/share/icons/hicolor/. The launcher runs the app from this folder (Path=),
-# so if you move the repository, run this again. Nothing needs sudo.
+# ~/.local/share/icons/hicolor/. The launcher runs the app from this folder (Path=)
+# with the python3 that is active now (or the one in .venv), so if you move the
+# repository or change the virtual environment, run this again. Nothing needs sudo.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,6 +32,21 @@ fi
 
 [ -f "$ROOT/uartkit/assets/icon-256.png" ] || { echo "Icons missing: run python3 tools/make_icon.py"; exit 1; }
 
+# The launcher starts without your shell's virtual environment, and shows no
+# errors, so find a Python that works now.
+PYTHON=""
+for p in "$(command -v python3 || true)" "$ROOT/.venv/bin/python3"; do
+  if [ -x "$p" ] && "$p" -c "import serial, numpy; from pyqtgraph.Qt import QtWidgets" 2>/dev/null; then
+    PYTHON="$p"
+    break
+  fi
+done
+[ -n "$PYTHON" ] || {
+  echo "python3 can't load the app's packages. Install them first (docs/getting-started.md, step 6)."
+  echo "If they are in a virtual environment, activate it and run this again."
+  exit 1
+}
+
 for s in $SIZES; do
   install -Dm644 "$ROOT/uartkit/assets/icon-$s.png" "$ICONS/${s}x${s}/apps/uartkit.png"
 done
@@ -43,7 +59,7 @@ Type=Application
 Name=UART Kit
 GenericName=UART detector and terminal
 Comment=Detect an unknown serial port's settings with an ESP32, then talk to it
-Exec=python3 -m uartkit gui
+Exec="$PYTHON" -m uartkit gui
 Path=$ROOT
 Icon=uartkit
 Terminal=false

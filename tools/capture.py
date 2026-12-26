@@ -34,8 +34,8 @@ def main():
     out = args.output or os.path.join("captures", time.strftime("capture-%Y%m%d-%H%M%S.log"))
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
 
-    s = open_port(args.port)
     try:
+        s = open_port(args.port)
         settings = ensure_bridge(s)    # bridge mode, stale/replayed data cleared
     except RuntimeError as e:
         sys.exit(str(e))
@@ -43,6 +43,7 @@ def main():
           "Power on or reboot the device now. Ctrl+C to stop.",
           file=sys.stderr)
 
+    sys.stdout.reconfigure(errors="replace")     # some encodings can't show every character
     total = printable = 0
     start = time.time()
     try:

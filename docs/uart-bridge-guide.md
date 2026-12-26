@@ -127,8 +127,8 @@ python3 -m uartkit gui
 1. Choose the ESP32's port and click **Connect**.
 2. On the **Detect** tab, keep pins at `16` (or list several, e.g. `16,4,5`,
    to find which pin carries data), click **Capture & detect**, then
-   **power-cycle the device** within the wait time. Recording starts at the
-   first edge.
+   **power-cycle the device** within the wait time. Recording starts when the
+   device sends something; switching it off and on doesn't count.
 3. The app shows:
    - the **waveform** of each pin, with the decoded characters above the bits
      (red means a framing or parity error),
@@ -144,8 +144,11 @@ python3 -m uartkit gui
 Without the app, the same detection runs from the command line:
 
 ```bash
-python3 -m uartkit detect /dev/ttyUSB0 --pins 16 --apply
+python3 -m uartkit detect /dev/ttyUSB0 --apply
 ```
+
+`--pins 16,4,5` records other pins too. `--apply` only uses what was detected on
+the pin the bridge listens on (GPIO 16), and says so if that was nothing.
 
 ### Or use a plain terminal
 
@@ -156,7 +159,7 @@ tools/console.sh
 You'll see the bridge's banner:
 
 ```
-[bridge] ready: UART kit v2.0, device 115200 8N1, device TX->GPIO16, device RX<-GPIO17. Ctrl+] then ? for help.
+[bridge] ready: UART kit v2.1, device 115200 8N1, device TX->GPIO16, device RX<-GPIO17. Ctrl+] then ? for help.
 ```
 
 A line of garbage just before the banner is normal. It's the ESP32's own
@@ -185,8 +188,8 @@ wire and picks the nearest standard rate:
 the router's 57,600 from its live traffic.)
 
 **B. Step through rates.** Press **Ctrl+]** then **-** or **+** to move to the
-previous or next standard rate (... 38400, 57600, 74880, 115200, 230400 ...),
-and reboot the device after each change.
+previous or next standard rate (... 38400, 57600, 74880, 115200, 230400 ...,
+up to 921600), and reboot the device after each change.
 
 **C. Analyze a capture offline.** Record the garbage, then estimate the rate
 from it:
@@ -196,7 +199,8 @@ python3 tools/capture.py /dev/ttyUSB0 --seconds 60 -o captures/wrong.log
 python3 tools/detect_baud.py captures/wrong.log --captured-at 115200
 ```
 
-This works when the device is slower than the capture rate. For example, a
+This works when the device is 2 to 4 times slower than the capture rate. If it is
+slower than that, the tool tells you which rate to capture at next. For example, a
 router at 57,600 captured at 115,200 shows every bit as exactly 2 samples:
 
 ```
@@ -226,8 +230,8 @@ GPIO 17 to 3.3 V** holds the line high and prevents it.
 
 ## Step 8: Script it
 
-Close the interactive console first: only one program should use the port
-at a time.
+Close the interactive console first: only one program can use the port at a
+time.
 
 **Record a boot log:**
 
@@ -267,8 +271,21 @@ In the console, press **Ctrl+]**, then:
 | `c` | Switch to control mode (what the app uses; `python3 -m uartkit bridge PORT` switches back) |
 | Ctrl+] | Send a literal Ctrl+] to the device |
 
+Press the second key within 2 seconds. After that the Ctrl+] is forgotten, and
+nothing is sent to the device.
+
 Bridge messages always start with `[bridge]` on their own line, so they can't
 be mistaken for device output.
+
+**Pasting long text.** The app and `tools/send.py` send at the device's own speed,
+so the ESP32 never loses any of it. A plain terminal sends at USB speed: the ESP32
+holds about 16 KB, and anything beyond that is lost. For longer text, paste it in
+parts.
+
+The device can still lose characters itself. The MT7620 router this was tested on
+sometimes dropped or changed a few in a 10 KB paste, and printed `ttyS1: 1 input
+overrun(s)`, although every character left the ESP32 correctly. Check what arrived
+before you rely on it, for example by comparing its size with `wc`.
 
 ## Troubleshooting
 
@@ -280,8 +297,11 @@ be mistaken for device output.
 | Junk characters before your first command | GPIO 17 floats while the ESP32 resets; add a 10 kΩ pull-up to 3.3 V (step 7). |
 | `tools/flash.sh` says the port is in use | Close the console (or any other serial terminal) first. |
 | A terminal shows the same text repeating endlessly, faster than the line could carry it | A USB-adapter glitch after an ESP32 reset: it replays the last data until the ESP32 sends something new. The app and Python tools clear it automatically; in a plain terminal press Ctrl+] then `?`. |
-| The app says the ESP32 didn't answer | Flash the v2 firmware (`tools/flash.sh`). Close any other program using the port. |
-| Detection says "low" confidence | Record longer, or make the device print more (a full boot log is ideal). Check GND. |
+| The app says the ESP32 didn't answer | Flash the v2 firmware (`tools/flash.sh`). |
+| "in use by another program" | Click Disconnect in the app, or close the other tool or terminal. |
+| Detection says "low" confidence | Record longer, or make the device print more (a full boot log is ideal). Check GND. If it says "probably a clock or PWM", that pin isn't a UART. |
+| Detection says another pin filled the recording | That pin changes too fast. Record the pin you're interested in on its own. |
+| Output has holes at 1 Mbaud or more | The USB link carries 921,600 baud. Short bursts get through; a steady stream doesn't. |
 | ESP32 resets in a loop or won't flash | GPIO 12 / 0 / 2 / 15 are boot-strapping pins. Don't wire anything to them. |
 
 ## Windows
@@ -302,6 +322,7 @@ The bridge uses GPIO 16 (RX) and GPIO 17 (TX). To use others, edit
 `BRIDGE_RX_PIN` and `BRIDGE_TX_PIN` at the top of `uart_bridge.ino`. Avoid
 GPIO 6–11 (wired to flash), the strapping pins 0, 2, 5, 12 and 15, and
 34–39 for TX (input only). Auto-detect needs the RX pin to be GPIO 0–31.
+GPIO 1 and 3 carry the ESP32's own USB connection, so they can't be recorded.
 
 ## How the terminal's auto-detect works (Ctrl+] a)
 
@@ -319,8 +340,12 @@ off and stores a CPU-cycle timestamp (4.2 ns at 240 MHz) and the pin levels at
 every change. Timing resolution is about 0.1–0.2 µs, set by the polling loop.
 Every 150 ms it pauses for about 1 ms so the ESP32's watchdog stays happy;
 those pauses are marked as blind gaps and shown as dotted lines on the
-waveform. A capture holds up to 20,000 edges, about 4,000 characters, then is
-uploaded to the PC.
+waveform. Characters sent during a pause are missing from the decoded text, with
+nothing there to show it: about 7 at 57600 baud, 13 at 115200. The terminal has
+no such pauses, so read long logs there. A capture holds up to 20,000 edges, about 4,000 characters, shared by
+all recorded pins, then is uploaded to the PC. The recording time starts once the
+device sends (20 edges without a pause of about half a second); the few edges made
+by switching it off and on don't start it.
 
 **Analysis (PC), per pin:**
 
@@ -337,7 +362,10 @@ uploaded to the PC.
    polarities. Each is scored on framing errors, parity errors and how much
    of the result is readable text, with a small preference for common formats.
    (8N2 traffic decodes perfectly as 8N1, so 8N1 is reported; for receiving
-   they're equivalent.)
+   they're equivalent.) After each blind gap the decoder finds the frames again
+   by trying each possible start bit and keeping the one that decodes cleanly.
+4. **Sanity check.** A clock or PWM signal also decodes without errors, as one
+   character repeated forever. That is reported with low confidence and a note.
 
 **Limits.** Detection works up to about 1 Mbaud, which covers practically every
 debug console. Inverted means inverted 3.3 V logic: true RS-232 (±12 V) must go
@@ -346,5 +374,5 @@ through a level converter such as a MAX3232, or it will damage the ESP32.
 **Control protocol** (for scripts): in control mode the firmware takes text
 commands (`HELLO`, `STATUS`, `UART baud=… data=… parity=… stop=… invert=…`,
 `CAPTURE pins=… ms=… wait_ms=… edges=…`, `BRIDGE`) and answers with lines
-starting with `#`. See the top of `uart_bridge/uart_bridge.ino`, or use the
+starting with `#`. Ctrl+] stops a running capture. See the top of `uart_bridge/uart_bridge.ino`, or use the
 `uartkit.device.Kit` class in Python.

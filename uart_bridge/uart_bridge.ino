@@ -16,6 +16,7 @@
 // serial terminal press Ctrl+] then:
 //   +  next baud    -  previous baud    a  auto-detect baud    ?  help
 //   c  switch to control mode (used by the GUI)    Ctrl+]  literal Ctrl+]
+// If no second key follows within 2 seconds, the Ctrl+] is forgotten.
 //
 // CONTROL (used by the PC tools/GUI): newline-terminated text commands, replies
 // are lines starting with '#'.
@@ -23,10 +24,13 @@
 //   STATUS
 //   UART baud=57600 data=8 parity=N stop=1 invert=0      (saved to flash)
 //   CAPTURE pins=16 ms=3000 wait_ms=15000 edges=20000
-//       Records raw edges on up to 7 pins, then replies
-//       "#CAP n=<records> tick_hz=<Hz> pins=<list> init=<levels> gaps=<g>"
+//       Records raw edges on up to 7 pins, once the device starts sending, then
+//       replies
+//       "#CAP n=<records> tick_hz=<Hz> pins=<list> init=<levels> gaps=<g> full=<0|1>"
+//       (full=1: the buffer filled up before the time was over)
 //       followed by n uint32 timestamps (little-endian CPU cycles) and then
 //       n level bytes (bit i = pin i; bit 7 set = resync point after a gap).
+//       Sending Ctrl+] stops it early: "#ERR cancelled".
 //   BRIDGE                                                 (back to bridge mode)
 //
 // Full guide: docs/uart-bridge-guide.md
@@ -51,7 +55,7 @@
 #ifndef DEFAULT_DEVICE_BAUD
 #define DEFAULT_DEVICE_BAUD 115200
 #endif
-#define FW_VERSION "2.0"
+#define FW_VERSION "2.1"
 static_assert(BRIDGE_RX_PIN < 32, "raw capture reads GPIO_IN_REG, which covers GPIO 0-31");
 
 HardwareSerial &Device = Serial1;         // UART1 exists on every ESP32 variant
@@ -65,6 +69,13 @@ struct UartCfg {
   bool invert;       // inverted logic levels (idle LOW)
 } cfg;
 
+struct CaptureResult {
+  uint32_t n;                             // records in capTs/capLv
+  uint8_t init;                           // levels before the first record
+  uint32_t gaps;
+  bool full, cancelled;
+};
+
 const uint32_t RATES[] = {
   1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200,
   230400, 250000, 460800, 500000, 921600, 1000000, 1500000
@@ -72,8 +83,10 @@ const uint32_t RATES[] = {
 const int NRATES = sizeof(RATES) / sizeof(RATES[0]);
 
 const uint8_t ESC = 0x1D;                 // Ctrl+]
+const uint32_t ESC_TIMEOUT_MS = 2000;
 enum Mode { BRIDGE, CONTROL } mode = BRIDGE;
-bool escPending = false;
+bool escPending = false;                  // Ctrl+] seen, waiting for the second key...
+uint32_t escMs = 0;                       // ...since then
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
 // ---------------------------------------------------------------------------
@@ -108,11 +121,17 @@ uint32_t serialConfig(uint8_t data, char parity, uint8_t stop) {
 }
 
 void startDeviceUart() {
-  Device.end();
   Device.setRxBufferSize(8192);           // room for fast boot-log bursts
   Device.setTxBufferSize(1024);
   Device.begin(cfg.baud, serialConfig(cfg.data, cfg.parity, cfg.stop),
                BRIDGE_RX_PIN, BRIDGE_TX_PIN, cfg.invert);
+}
+
+void stopDeviceUart() {
+  // end() turns the TX pin into a plain GPIO output. Give that the line's idle
+  // level first, or the device sees a low pulse and reads it as a character.
+  gpio_set_level((gpio_num_t)BRIDGE_TX_PIN, cfg.invert ? 0 : 1);
+  Device.end();
 }
 
 void saveCfg() {
@@ -154,6 +173,13 @@ void applyBaud(uint32_t baud) {
   while (Device.available()) Device.read();   // drop bytes decoded at the old rate
   saveCfg();
   say("device = %s (saved)", cfgString());
+  if (baud > PC_BAUD) say("this is faster than the USB side (%d baud): long output will have holes", PC_BAUD);
+}
+
+void stepBaud(int dir) {                  // next or previous rate that USB can keep up with
+  int i = nearestRateIndex(cfg.baud);
+  do i = (i + dir + NRATES) % NRATES; while (RATES[i] > PC_BAUD);
+  applyBaud(RATES[i]);
 }
 
 // ---------------------------------------------------------------------------
@@ -239,42 +265,50 @@ static inline uint8_t packLevels(uint32_t reg, const int *pins, int npins) {
 // Polls the pins with interrupts off, in 150 ms chunks (the interrupt watchdog
 // fires at 300 ms). Between chunks interrupts run for ~1 ms; the first record
 // of each later chunk is a resync point (bit 7) so the PC knows about the gap.
-// Recording starts at the first edge (or gives up after waitMs), then runs for
-// durMs or until the buffer is full.
-uint32_t capture(const int *pins, int npins, uint32_t durMs, uint32_t waitMs,
-                 uint32_t maxN, uint8_t *initOut, uint32_t *gapsOut) {
+//
+// Recording runs for durMs from the moment the device starts sending: 20 edges
+// without a pause of about half a second. Fewer are kept but don't start the
+// clock, because switching a device off and on makes a few edges long before it
+// prints anything. If it never starts sending, whatever was seen within waitMs
+// is returned. Also stops when the buffer is full, or when the PC sends Ctrl+].
+const uint32_t BURST_EDGES = 20;
+const uint32_t BURST_PAUSE_MS = 400;
+
+CaptureResult capture(const int *pins, int npins, uint32_t durMs, uint32_t waitMs, uint32_t maxN) {
   uint32_t inMask = 0;
   for (int i = 0; i < npins; i++) inMask |= 1UL << pins[i];
   const uint32_t chunk = ESP.getCpuFreqMHz() * 150000UL;   // 150 ms in cycles
 
-  uint32_t n = 0, gaps = 0;
-  bool recording = false;
-  uint32_t last = REG_READ(GPIO_IN_REG) & inMask;
-  uint8_t init = packLevels(last, pins, npins);
-  uint32_t armedMs = millis(), trigMs = 0;
+  CaptureResult res = {};
+  uint32_t n = 0;
+  uint32_t burstEdges = 0, burstStart = 0;  // latest run of edges without a pause
+  bool sending = false;
+  uint32_t armedMs = millis(), sendingMs = 0, lastEdgeMs = 0;
 
   while (n < maxN) {
+    if (Serial.peek() == ESC) { res.cancelled = true; return res; }
     uint32_t chunkStartMs = millis();
-    if (!recording && chunkStartMs - armedMs > waitMs) break;
-    if (recording && chunkStartMs - trigMs > durMs) break;
-    bool triggeredNow = false;
+    if (!sending && chunkStartMs - armedMs > waitMs) break;
+    if (sending && chunkStartMs - sendingMs > durMs) break;
+    if (!sending && chunkStartMs - lastEdgeMs > BURST_PAUSE_MS) burstEdges = 0;
+    uint32_t edgesBefore = burstEdges;
 
     portENTER_CRITICAL(&mux);
     uint32_t r = REG_READ(GPIO_IN_REG) & inMask;
-    if (recording) {                                         // resync after the gap
+    if (n > 0) {                                             // resync after the gap
       capTs[n] = ESP.getCycleCount();
       capLv[n] = packLevels(r, pins, npins) | 0x80;
-      n++; gaps++;
+      n++;
     } else {
-      init = packLevels(r, pins, npins);                     // level just before arming
+      res.init = packLevels(r, pins, npins);                 // levels before the first edge
     }
-    last = r;
+    uint32_t last = r;
     uint32_t end = ESP.getCycleCount() + chunk;
     while ((int32_t)(ESP.getCycleCount() - end) < 0 && n < maxN) {
       uint32_t v = REG_READ(GPIO_IN_REG) & inMask;
       if (v != last) {
         uint32_t t = ESP.getCycleCount();
-        if (!recording) { recording = true; triggeredNow = true; }
+        if (burstEdges++ == 0) burstStart = n;
         capTs[n] = t;
         capLv[n] = packLevels(v, pins, npins);
         n++;
@@ -283,12 +317,21 @@ uint32_t capture(const int *pins, int npins, uint32_t durMs, uint32_t waitMs,
     }
     portEXIT_CRITICAL(&mux);
 
-    if (triggeredNow) trigMs = chunkStartMs;
+    if (burstEdges != edgesBefore) lastEdgeMs = chunkStartMs;
+    if (!sending && burstEdges >= BURST_EDGES) { sending = true; sendingMs = chunkStartMs; }
     delay(1);
   }
-  *initOut = init;
-  *gapsOut = gaps;
-  return n;
+
+  res.full = n >= maxN;
+  if (sending && burstStart > 0) {        // drop the lone edges from before
+    res.init = capLv[burstStart - 1] & 0x7F;
+    n -= burstStart;
+    memmove(capTs, capTs + burstStart, n * 4);
+    memmove(capLv, capLv + burstStart, n);
+  }
+  for (uint32_t i = 0; i < n; i++) if (capLv[i] & 0x80) res.gaps++;
+  res.n = n;
+  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -326,8 +369,11 @@ void cmdCapture(const String &line) {
     int comma = pinStr.indexOf(',', from);
     String p = pinStr.substring(from, comma < 0 ? pinStr.length() : comma);
     int pin = p.toInt();
-    if (pin < 0 || pin > 31 || pin == BRIDGE_TX_PIN || (pin >= 6 && pin <= 11)) {
-      reply("ERR bad pin %d (allowed: GPIO 0-31 except 6-11 and the TX pin %d)", pin, BRIDGE_TX_PIN);
+    // pinMode() on the USB serial pins would cut our own link to the PC.
+    if (pin < 0 || pin > 31 || pin == BRIDGE_TX_PIN || (pin >= 6 && pin <= 11) ||
+        pin == (int)SOC_RX0 || pin == (int)SOC_TX0) {
+      reply("ERR bad pin %d (allowed: GPIO 0-31 except 6-11, the TX pin %d and the USB serial pins %d and %d)",
+            pin, BRIDGE_TX_PIN, (int)SOC_TX0, (int)SOC_RX0);
       return;
     }
     pins[npins++] = pin;
@@ -352,17 +398,17 @@ void cmdCapture(const String &line) {
   reply("ARMED max=%lu", (unsigned long)maxN);
   Serial.flush();
 
-  uint8_t init; uint32_t gaps;
-  uint32_t n = capture(pins, npins, durMs, waitMs, maxN, &init, &gaps);
+  CaptureResult res = capture(pins, npins, durMs, waitMs, maxN);
   while (Device.available()) Device.read();   // UART1 also saw this traffic; drop it
+  if (res.cancelled) { reply("ERR cancelled"); return; }
 
   String pinList;
   for (int i = 0; i < npins; i++) { if (i) pinList += ","; pinList += pins[i]; }
-  reply("CAP n=%lu tick_hz=%lu pins=%s init=%u gaps=%lu",
-        (unsigned long)n, (unsigned long)(ESP.getCpuFreqMHz() * 1000000UL),
-        pinList.c_str(), init, (unsigned long)gaps);
-  Serial.write((const uint8_t *)capTs, n * 4);
-  Serial.write(capLv, n);
+  reply("CAP n=%lu tick_hz=%lu pins=%s init=%u gaps=%lu full=%d",
+        (unsigned long)res.n, (unsigned long)(ESP.getCpuFreqMHz() * 1000000UL),
+        pinList.c_str(), res.init, (unsigned long)res.gaps, res.full);
+  Serial.write((const uint8_t *)capTs, res.n * 4);
+  Serial.write(capLv, res.n);
   Serial.flush();
 }
 
@@ -379,9 +425,14 @@ void cmdUart(const String &line) {
     reply("ERR bad UART settings");
     return;
   }
-  cfg = c;
-  startDeviceUart();
-  saveCfg();
+  bool same = c.baud == cfg.baud && c.data == cfg.data && c.parity == cfg.parity &&
+              c.stop == cfg.stop && c.invert == cfg.invert;
+  if (!same) {
+    stopDeviceUart();
+    cfg = c;
+    startDeviceUart();
+    saveCfg();
+  }
   reply("OK uart %s", cfgString());
 }
 
@@ -429,8 +480,8 @@ void help() {
 
 void handleKey(int c) {
   switch (c) {
-    case '+': applyBaud(RATES[(nearestRateIndex(cfg.baud) + 1) % NRATES]); break;
-    case '-': applyBaud(RATES[(nearestRateIndex(cfg.baud) + NRATES - 1) % NRATES]); break;
+    case '+': stepBaud(+1); break;
+    case '-': stepBaud(-1); break;
     case 'a': case 'A': autodetect(); break;
     case 'c': case 'C': enterControl(); break;
     case '?': case 'h': case 'H': help(); break;
@@ -442,7 +493,7 @@ void handleKey(int c) {
 // ---------------------------------------------------------------------------
 
 void setup() {
-  Serial.setRxBufferSize(2048);
+  Serial.setRxBufferSize(16384);          // room for text pasted into a plain terminal
   Serial.setTxBufferSize(4096);
   Serial.begin(PC_BAUD);
   prefs.begin("uartbridge", false);       // same namespace as v1: keeps a saved baud
@@ -456,18 +507,19 @@ void setup() {
 void loop() {
   static String lineBuf;
   uint8_t buf[256];
-  int n;
 
-  if (mode == BRIDGE) {
-    while ((n = Device.available()) > 0) {                   // device -> PC
-      n = Device.readBytes(buf, std::min(n, (int)sizeof(buf)));
-      Serial.write(buf, n);
-    }
-  } else {
-    while (Device.available()) Device.read();                // control mode: don't mix device data in
+  // Each pass moves at most 256 bytes each way and never waits for the device,
+  // so a flood in one direction can't block the other.
+  int n = std::min(Device.available(), (int)sizeof(buf));    // device -> PC
+  if (n > 0) {
+    n = Device.readBytes(buf, n);
+    if (mode == BRIDGE) Serial.write(buf, n);                // control mode: don't mix device data in
   }
 
-  while (Serial.available() > 0) {
+  if (escPending && millis() - escMs > ESC_TIMEOUT_MS) escPending = false;
+
+  int room = mode == BRIDGE ? std::min((int)Device.availableForWrite(), 256) : 256;
+  while (room-- > 0 && Serial.available() > 0) {             // PC -> device
     int c = Serial.read();
     if (mode == CONTROL) {
       if (c == ESC) continue;
@@ -479,6 +531,7 @@ void loop() {
       handleKey(c);
     } else if (c == ESC) {
       escPending = true;
+      escMs = millis();
     } else {
       Device.write((uint8_t)c);
     }

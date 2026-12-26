@@ -10,9 +10,10 @@ come in multiples of k (k=2 gives runs of 2, 4, 6). The device baud is then
 capture_baud / k. Example: a router sending at 57600 captured at 115200 gives
 runs of 2, 4 and 6 only.
 
-This only works when the device is slower than the capture rate (by 2-3x for
-best results). If the runs show no pattern, try a higher capture baud, or use
-the bridge's live auto-detect instead (Ctrl+] then a in the console).
+This only works when the device is slower than the capture rate, by 2-4x. If the
+runs show no pattern, try a higher capture baud; if the device turns out to be
+much slower, a lower one. Or use the bridge's live auto-detect instead (Ctrl+]
+then a in the console).
 """
 import argparse
 import collections
@@ -38,6 +39,11 @@ def interior_runs(data):
     return hist
 
 
+def slower(baud):
+    """The standard rate to capture at next: about 6 times slower."""
+    return max((r for r in STANDARD if r <= baud / 6), default=STANDARD[0])
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("capture", help="raw capture file (e.g. from tools/capture.py)")
@@ -56,6 +62,11 @@ def main():
 
     hist = interior_runs(data)
     total = sum(hist.values())
+    if total < 100 and len(data) >= 500:
+        # Each device bit spans most of a byte or more, so no run fits inside one.
+        sys.exit(f"The device is much slower than the capture baud: probably {args.captured_at // 6} baud or less.\n"
+                 f"Capture again with the bridge at {slower(args.captured_at)} baud (Ctrl+] then - in the console), then run\n"
+                 f"this with --captured-at {slower(args.captured_at)}. Or use the bridge's live auto-detect (Ctrl+] then a).")
     if total < 100:
         sys.exit("Too little data to analyze; capture more (a full boot log is ideal).")
 

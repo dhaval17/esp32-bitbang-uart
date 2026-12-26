@@ -20,7 +20,9 @@ fi
 # Put the firmware in bridge mode and clear stale data (needs pyserial; optional).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if python3 -c "import serial" 2>/dev/null; then
-  (cd "$ROOT" && python3 -m uartkit bridge "$PORT") || true
+  rc=0
+  (cd "$ROOT" && python3 -m uartkit bridge "$PORT") || rc=$?
+  [ "$rc" -ne 3 ] || exit 1             # another program has the port
 fi
 
 echo "Connecting to $PORT at $PC_BAUD baud."

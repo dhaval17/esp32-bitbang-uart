@@ -67,8 +67,10 @@ then `a` (auto-detect baud), `+`/`-` (step through rates) or `?` (help).
 Tested on a classic ESP32 dev board (CP2102) with arduino-esp32 4.0.0, reading
 and typing into a MediaTek MT7620 router's root console: detected as 57,600
 8N1, normal polarity, from its live output. Detection is also tested on
-synthetic signals from 4,800 to 921,600 baud, with both polarities and six
-frame formats (`python3 -m pytest tests`).
+synthetic signals from 300 to 921,600 baud, with both polarities and six
+frame formats. The firmware, app and tools are tested together on the PC, with
+the real firmware source running on a simulated ESP32 (needs Linux and g++):
+`python3 -m pytest tests`.
 
 ## Repository layout
 
@@ -76,7 +78,7 @@ frame formats (`python3 -m pytest tests`).
 uart_bridge/        ESP32 firmware: bridge mode (terminal) + control mode (raw capture)
 uartkit/            PC side: decoder, detector, device protocol, desktop app
 tools/              install, flash, console, capture, send, baud estimation
-tests/              detection tests on synthetic signals
+tests/              detection, firmware, app and tool tests (sim/: the simulated ESP32)
 docs/               getting started, and the full usage guide
 esp32-bitbang-uart.ino   bit-banged UART demo (one message each way)
 baud_sweep/         bit-banged UART speed test, 9600 baud to 4 Mbaud

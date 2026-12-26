@@ -185,7 +185,7 @@ python3 -m uartkit gui /dev/ttyUSB0
 The port is optional: without it, choose it from the list in the window.
 
 1. Click **Connect**. The top bar shows
-   `Connected: firmware v2.0, device TX → GPIO16, device RX ← GPIO17`.
+   `Connected: firmware v2.1, device TX → GPIO16, device RX ← GPIO17`.
 2. Nothing is wired to the ESP32 yet, so there's nothing to detect. Next, wire
    it to your target device: [uart-bridge-guide.md](uart-bridge-guide.md),
    steps 3 (find the pins) and 4 (wire it up).
@@ -194,15 +194,18 @@ The port is optional: without it, choose it from the list in the window.
    Details are in step 5 of the bridge guide.
 
 **Optional (Linux): add it to your app list.** This puts UART Kit, with its
-icon, in your desktop's app search, so you can pin it to the dock:
+icon, in your desktop's app search, so you can pin it to the dock. If you use a
+virtual environment, activate it first: the icon starts the app with that Python.
 
 ```bash
 tools/install_desktop_entry.sh            # --uninstall removes it
 ```
 
 While the app is connected it holds the serial port, so `tools/console.sh`
-and the other tools can't use it. Click **Disconnect** (or close the window)
-first: that also puts the firmware back into terminal mode.
+and the other tools can't use it: they stop with "in use by another program".
+Click **Disconnect** (or close the window) first: that also puts the firmware
+back into terminal mode. (`screen`, started by hand, doesn't check and would
+take part of the data.)
 
 ---
 
@@ -228,8 +231,9 @@ first: that also puts the firmware back into terminal mode.
 | `arduino-cli not found` | Run `tools/install_toolchain.sh`; it installs to `~/.local/bin` |
 | `ESP32 board package missing` | The toolchain install didn't finish: run it again |
 | Flash: `Failed to connect` / `Timed out` | Hold BOOT while it says `Connecting....` |
+| "in use by another program" | Click Disconnect in the app, or close the other tool or terminal |
 | Flash: port is in use | Close the app, `screen` or any other serial terminal |
 | `externally-managed-environment` from pip | Use the apt packages or a virtual environment (step 6) |
 | `No module named uartkit` | Run commands from the repository folder |
 | `No module named 'PyQt6'` (or similar) | Install a Qt binding: `python3-pyqt6` (apt) or `pip install PyQt6` |
-| App: "the ESP32 didn't answer" | Flash the firmware (step 4); close other programs using the port |
+| App: "the ESP32 didn't answer" | Flash the firmware (step 4) |
