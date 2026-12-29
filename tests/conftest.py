@@ -1,6 +1,7 @@
 import os
 import shutil
 import sys
+import time
 
 import pytest
 
@@ -49,3 +50,29 @@ def cable(board):
     yield make
     for c in cables:
         c.close()
+
+
+@pytest.fixture(scope="session")
+def app():
+    """The Qt application. Qt is imported here only: the firmware tests also run without it."""
+    qt = pytest.importorskip("pyqtgraph.Qt")
+    return qt.QtWidgets.QApplication.instance() or qt.QtWidgets.QApplication([])
+
+
+def spin(app, seconds):
+    """Run the app for a while."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.002)
+
+
+def wait_until(app, cond, timeout=5.0):
+    """Run the app until cond() is true. False: it still isn't after `timeout` seconds."""
+    end = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() >= end:
+            return False
+        app.processEvents()
+        time.sleep(0.002)
+    return True

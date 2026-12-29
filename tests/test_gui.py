@@ -5,17 +5,14 @@ import pytest
 
 pytest.importorskip("pyqtgraph")
 
+from conftest import spin, wait_until  # noqa: E402
 from simboard import wait_for  # noqa: E402
-from uartkit import gui  # noqa: E402
+from terminal_window import CTRL, SHIFT, QTest, press, shown  # noqa: E402
+from uartkit import gui, gui_terminal  # noqa: E402
 from uartkit.device import KitError  # noqa: E402
 from uartkit.signal import Capture, Channel, synthesize  # noqa: E402
 
 TEXT = b"U-Boot 1.1.3 (Jul 29 2015)\r\nBoard: Ralink APSoC DRAM: 64 MB\r\n" * 3
-
-
-@pytest.fixture(scope="session")
-def app():
-    return gui.QApplication.instance() or gui.QApplication([])
 
 
 @pytest.fixture
@@ -45,13 +42,6 @@ def window(app, warnings):
         w.close()
 
 
-def spin(app, seconds):
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        app.processEvents()
-        time.sleep(0.002)
-
-
 def settle(app, w, timeout=10):
     """Run the app until no background task is left."""
     end = time.monotonic() + timeout
@@ -62,8 +52,8 @@ def settle(app, w, timeout=10):
 
 
 def type_line(app, w, text):
-    w.input.setText(text)
-    w.send_line()
+    QTest.keyClicks(w.terminal.text, text)
+    press(w.terminal, "Return")
     spin(app, 0.1)
 
 
@@ -96,13 +86,118 @@ def test_terminal_opened_during_a_capture_works_afterwards(app, window, board):
     assert bytes(b.received) == b"reboot\n"
     b.device_sends(b"rebooting")
     spin(app, 0.2)
-    assert "rebooting" in w.term.toPlainText()
+    assert "rebooting" in shown(w.terminal)
 
 
-def test_a_line_that_could_not_be_sent_stays_in_the_box(app, window, board):
-    w = window(board().port)                # Detect tab: the firmware is in control mode
+# ---- typing in the terminal ----
+
+def test_every_key_goes_to_the_device_at_once(app, window, board):
+    b = board()
+    w = window(b.port, gui.TERMINAL_TAB)
+    press(w.terminal, "4")                  # stops U-Boot: one key, without Enter
+    assert wait_until(app, lambda: bytes(b.received) == b"4")
+    QTest.keyClicks(w.terminal.text, "ls")
+    for name in ("Tab", "Up", "Backspace"):
+        press(w.terminal, name)
+    assert wait_until(app, lambda: bytes(b.received) == b"4ls\t\x1b[A\x7f")
+    assert shown(w.terminal) == ""          # the device does the echo
+
+
+def test_what_the_device_sends_is_shown(app, window, board):
+    b = board()
+    w = window(b.port, gui.TERMINAL_TAB)
+    b.device_sends(b"# lx\b \b\x1b[1;32ms\x1b[0m\r\nbin\r\n# ")
+    assert wait_until(app, lambda: shown(w.terminal) == "# ls\nbin\n# ")
+
+
+@pytest.mark.parametrize("connected", [True, False])
+def test_typing_that_cannot_be_sent_is_reported(app, window, board, connected):
+    b = board()
+    w = window(b.port if connected else None)       # Detect tab: the firmware is in control mode
     type_line(app, w, "reboot")
-    assert w.input.text() == "reboot"
+    assert "Not sent" in w.statusBar().currentMessage() and bytes(b.received) == b""
+
+
+def test_the_keys_go_to_the_terminal_when_it_opens(app, window, board):
+    b = board()
+    w = window(b.port)
+    w.tabs.tabBar().setFocus()
+    w.tabs.setCurrentIndex(gui.TERMINAL_TAB)
+    settle(app, w)
+    assert w.focusWidget() is w.terminal.text
+    w.uart_apply_btn.setFocus()
+    w.apply_manual()
+    settle(app, w)
+    assert w.focusWidget() is w.terminal.text
+    w.toggle_connect()
+    w.connect_btn.setFocus()
+    w.toggle_connect()
+    settle(app, w)
+    assert w.focusWidget() is w.terminal.text
+
+
+def test_f6_goes_to_the_settings_and_back(app, window, board):
+    b = board()                             # Tab belongs to the device
+    w = window(b.port, gui.TERMINAL_TAB)
+    w.activateWindow()
+    press(w.terminal, "F6")
+    assert w.focusWidget() in (w.baud_combo, w.baud_combo.lineEdit())
+    QTest.keyClick(w.focusWidget(), gui.Qt.Key.Key_F6)
+    assert w.focusWidget() is w.terminal.text and bytes(b.received) == b""
+
+
+@pytest.mark.parametrize("stop", ["ctrl+c", "disconnect"])
+def test_a_long_paste_can_be_stopped(app, window, board, stop):
+    b = board()
+    w = window(b.port, gui.TERMINAL_TAB)
+    app.clipboard().setText("x" * 20_000)
+    press(w.terminal, "V", CTRL | SHIFT)
+    spin(app, 0.1)
+    assert w.terminal.sending.isVisibleTo(w) and "characters left" in w.terminal.sending.text()
+    assert 10 < len(b.received) < 500       # with a gap between the characters, see PacedWriter
+    if stop == "ctrl+c":
+        press(w.terminal, "c", CTRL)
+        assert wait_until(app, lambda: b.received.endswith(b"\x03"))
+    else:
+        w.toggle_connect()
+    n = len(b.received)
+    spin(app, 0.3)
+    assert not w.terminal.sending.isVisibleTo(w)
+    assert len(b.received) < 1000 and (stop == "disconnect" or len(b.received) == n)
+
+
+def test_the_text_is_not_drawn_again_for_every_pasted_character(app, window, board, monkeypatch):
+    b, reads = board(), []                  # it made pasting five times slower on a real board
+    w = window(b.port, gui.TERMINAL_TAB)
+    read = w.kit.read_available
+    monkeypatch.setattr(w.kit, "read_available", lambda: reads.append(1) or read())
+    app.clipboard().setText("x" * 200)
+    press(w.terminal, "V", CTRL | SHIFT)
+    assert wait_until(app, lambda: len(b.received) == 200)
+    assert len(reads) < 100
+
+
+def test_a_paste_goes_on_when_the_terminal_is_opened_again(app, window, board):
+    b = board()
+    w = window(b.port, gui.TERMINAL_TAB)
+    app.clipboard().setText("x" * 500)
+    press(w.terminal, "V", CTRL | SHIFT)
+    w.tabs.setCurrentIndex(gui.DETECT_TAB)
+    settle(app, w)
+    spin(app, 0.1)
+    assert len(b.received) < 200
+    w.tabs.setCurrentIndex(gui.TERMINAL_TAB)
+    assert wait_until(app, lambda: bytes(b.received) == b"x" * 500)
+
+
+def test_a_long_paste_arrives_completely(app, window, board):
+    b, text = board(), "".join(f"line {i}\n" for i in range(50))
+    w = window(b.port, gui.TERMINAL_TAB)
+    app.clipboard().setText(text)
+    press(w.terminal, "V", CTRL | SHIFT)
+    assert wait_until(app, lambda: len(b.received) >= len(text), 10)
+    spin(app, 0.1)
+    assert bytes(b.received).decode() == text and not w.terminal.sending.isVisibleTo(w)
 
 
 @pytest.mark.parametrize("baud", ["100", "6000000"])
@@ -159,12 +254,20 @@ def test_closing_during_a_capture_is_quick_and_frees_the_board(app, window, boar
 def test_log_with_unreadable_bytes_is_saved_whatever_the_system_encoding(app, window, tmp_path, monkeypatch):
     def windows_open(path, mode="r", encoding="cp1252", **kw):
         return open(path, mode, encoding=encoding, **kw)
-    monkeypatch.setattr(gui, "open", windows_open, raising=False)
+    monkeypatch.setattr(gui_terminal, "open", windows_open, raising=False)
     monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", staticmethod(lambda *a: (str(tmp_path / "t.log"), "")))
     w = window()
-    w.append_term("boot \ufffd ok")
-    w.save_log()
+    w.terminal.append(b"boot \xff ok")
+    w.terminal.set_options(times=False)
+    w.terminal.save_wanted.emit()
     assert (tmp_path / "t.log").read_text("utf-8") == "boot \ufffd ok"
+
+
+def test_a_log_that_cannot_be_saved_is_reported(app, window, warnings, tmp_path, monkeypatch):
+    missing = str(tmp_path / "missing" / "t.log")
+    monkeypatch.setattr(gui.QFileDialog, "getSaveFileName", staticmethod(lambda *a: (missing, "")))
+    window().save_log()
+    assert len(warnings) == 1 and "missing" in warnings[0]
 
 
 def test_a_real_uart_is_preferred_to_a_clock(app, window):

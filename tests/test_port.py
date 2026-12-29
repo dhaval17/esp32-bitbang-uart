@@ -6,15 +6,16 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 import serial
 
 from simboard import wait_for, write_wave
-from uartkit import device
+from uartkit import device, port as port_module
 from uartkit.decode import decode, frames_to_bytes
 from uartkit.device import Kit, KitError
-from uartkit.port import PC_BAUD, PortInUse, open_port, settle
+from uartkit.port import ESC, PC_BAUD, PacedWriter, PortInUse, open_port, settle
 from uartkit.signal import Channel, synthesize
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -296,6 +297,25 @@ def test_tools_wait_for_a_board_that_is_still_starting(board, args, typed):
     assert bytes(b.received) == typed
 
 
+def test_send_leaves_a_gap_after_each_character(board):
+    b, command = board(), "echo " + "x" * 295     # without a gap all of it arrives within a few ms
+    tool = subprocess.Popen([sys.executable, "tools/send.py", b.port, command, "--wait", "0.3"], cwd=ROOT,
+                            stdout=subprocess.PIPE, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    assert wait_for(lambda: b.received, 10)
+    begin = time.monotonic()
+    assert wait_for(lambda: len(b.received) > len(command), 10)
+    took = time.monotonic() - begin
+    assert tool.wait(10) == 0 and bytes(b.received) == command.encode() + b"\n"
+    tool.stdout.close()
+    assert took > 0.15
+
+
+def test_send_sends_everything_before_its_time_limit_counts(board):
+    b, command = board(), "x" * 1500
+    r = run("tools/send.py", b.port, command, "--timeout", "0.5", "--wait", "0.3")
+    assert r.returncode == 0 and wait_for(lambda: len(b.received) > len(command), 2)
+
+
 @pytest.mark.parametrize("args", [("-m", "uartkit", "detect", "PORT"), *TOOLS])
 def test_nothing_is_typed_into_a_device_when_the_kit_never_answered(args):
     # A pseudo-terminal with nothing behind it: any plain text we send would
@@ -343,3 +363,137 @@ def test_unreadable_bytes_do_not_stop_a_tool_with_a_legacy_output_encoding(board
     r = run(*args, PYTHONIOENCODING="cp1252")
     assert r.returncode == 0, r.stderr
     assert "later line" in r.stdout
+
+
+# ---- text that isn't sent yet ----
+
+class FakeSerial:
+    port = "fake"
+
+    def __init__(self):
+        self.sent = bytearray()
+
+    def write(self, data):
+        self.sent += data
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock for the pacing that only moves when the test says so."""
+    now = [1000.0]
+    monkeypatch.setattr(port_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
+
+
+def test_unsent_text_can_be_dropped(clock):
+    ser = FakeSerial()
+    w = PacedWriter(ser, "9600 8N1")
+    left = w.write(b"x" * 5000)
+    sent = len(ser.sent)
+    assert 0 < sent < 5000 and left == w.unsent == 5000 - sent
+    assert w.clear() == left
+    assert w.unsent == 0
+    clock[0] += 60
+    assert w.pump() == 0 and len(ser.sent) == sent
+
+
+def test_dropping_does_not_forget_what_the_esp32_still_holds(clock):
+    ser = FakeSerial()
+    w = PacedWriter(ser, "9600 8N1")
+    w.write(b"x" * 5000)
+    w.clear()
+    sent = len(ser.sent)
+    assert w.write(b"next") == 4 and len(ser.sent) == sent     # no room yet
+    clock[0] += 1
+    assert w.pump() == 0 and ser.sent.endswith(b"next")
+
+
+@pytest.fixture
+def paced_kit(monkeypatch, clock):
+    ser = FakeSerial()
+    monkeypatch.setattr("uartkit.device.open_port", lambda port: ser)
+    kit = Kit("fake")
+    kit._tx.set_rate("9600 8N1")
+    return kit, ser
+
+
+@pytest.mark.parametrize("baud,gap", [(57600, 0.001), (300, 0.033)])
+def test_gentle_sending_leaves_a_gap_after_each_byte(monkeypatch, clock, baud, gap):
+    # A real router lost characters in 30 of 1520 pasted lines without a gap, and in none of 400 with one.
+    ser = FakeSerial()
+    monkeypatch.setattr("uartkit.device.open_port", lambda port: ser)
+    kit = Kit("fake", gentle=True)
+    kit._tx.set_rate(f"{baud} 8N1")
+    kit.write(b"cat /proc/version\n")
+    for sent in range(1, 6):
+        assert len(ser.sent) == sent
+        clock[0] += gap * 0.8
+        assert kit.pump() == 18 - sent and len(ser.sent) == sent
+        clock[0] += gap * 0.5
+        kit.pump()
+    clock[0] += 60
+    assert kit.pump() == 18 - 7             # a late call doesn't catch up
+    kit.drop_unsent()
+    clock[0] += 60
+    kit.write(b"\x03")
+    assert bytes(ser.sent) == b"cat /pr\x03"
+
+
+@pytest.mark.parametrize("text", [
+    b"x" * 5000,                        # no escape keys
+    ESC * 500,                          # the cut falls between two pairs
+    b"x" + ESC * 500,                   # the cut falls inside a pair
+    b"x" * 228 + ESC * 500,             # the queue starts with a whole pair
+], ids=["plain", "between pairs", "inside a pair", "before a pair"])
+def test_dropping_never_leaves_half_an_escape_pair(paced_kit, clock, text):
+    kit, ser = paced_kit
+    kit.write(text)
+    sent = bytes(ser.sent)
+    queued = len(text.replace(ESC, ESC * 2)) - len(sent)
+    keep = sent.count(ESC) % 2          # the other half of a pair that is partly sent
+    assert kit.unsent == queued and bytes(ser.sent) == sent     # asking sends nothing
+    assert kit.drop_unsent() == queued - keep
+    assert kit.unsent == keep
+    clock[0] += 60
+    assert kit.pump() == 0
+    assert bytes(ser.sent) == sent + ESC * keep
+
+
+def test_the_firmware_takes_the_next_key_normally_after_a_drop(board, monkeypatch):
+    b = board()
+    k = Kit(b.port)
+    try:
+        k.enter_control()
+        k.set_uart(9600)
+        k.bridge()
+        now = [port_module.time.monotonic() + 100]
+        monkeypatch.setattr(port_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+        k.write(b"x" + ESC * 500)           # 228 bytes fit: the cut falls inside a pair
+        assert k.drop_unsent() > 0
+        now[0] += 60
+        assert k.pump() == 0
+        k.write(b"c")                       # would switch to control mode if half a pair were waiting
+        expected = b"x" + ESC * 114 + b"c"
+        assert wait_for(lambda: len(b.received) >= len(expected))
+        assert bytes(b.received) == expected
+    finally:
+        monkeypatch.undo()
+        k.close()
+
+
+def test_switching_modes_after_a_drop_inside_an_escape_pair(board, monkeypatch):
+    b = board()
+    k = Kit(b.port)
+    k.enter_control()
+    k.set_uart(9600)
+    k.bridge()
+    with monkeypatch.context() as m:
+        m.setattr(port_module, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
+        k._tx._at = 1000.0
+        k.write(b"x" + ESC * 500)           # the cut falls inside a pair, as above
+        assert k.drop_unsent() > 0 and k.unsent == 1
+        k.enter_control()                   # at once: that half is still waiting
+    k.bridge()
+    k.close()
+    time.sleep(0.1)
+    assert bytes(b.received).strip(ESC) == b"x"     # nothing of our commands

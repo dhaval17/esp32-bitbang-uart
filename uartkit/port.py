@@ -66,11 +66,17 @@ class PacedWriter:
     few KB: anything beyond that would be lost. So keep only about a quarter of a
     second's worth waiting inside the ESP32, and the rest here. Call pump()
     regularly.
+
+    gentle: one byte at a time, with a gap after it, for shells. A real router
+    lost characters in 30 of 1520 pasted lines without the gap ("input overrun"),
+    so commands ran with letters missing. With it, 400 lines arrived whole.
     """
     MAX_INSIDE = 2000           # fits the 2 KB buffer of firmware v2.0 too
+    GENTLE_RATE = 1000          # bytes/s
 
-    def __init__(self, ser: serial.Serial, settings: str = "115200 8N1"):
+    def __init__(self, ser: serial.Serial, settings: str = "115200 8N1", gentle: bool = False):
         self.ser = ser
+        self.gentle = gentle
         self._queue = bytearray()
         self._inside = 0.0      # estimated bytes waiting inside the ESP32
         self._at = time.monotonic()
@@ -82,22 +88,42 @@ class PacedWriter:
         bits = 1 + int(fmt[0]) + (fmt[1] != "N") + int(fmt[2])
         self.rate = 0.95 * int(baud) / bits         # bytes/s, a little under the real one
         self.window = min(self.MAX_INSIDE, max(16, self.rate / 4))
+        if self.gentle:
+            self.rate, self.window = min(self.rate, self.GENTLE_RATE), 1
 
     def write(self, data: bytes) -> int:
         self._queue += data
         return self.pump()
+
+    @property
+    def unsent(self) -> int:
+        """Number of bytes still to be sent."""
+        return len(self._queue)
+
+    def leading(self, byte: bytes) -> int:
+        """How many times in a row `byte` comes next among the unsent bytes."""
+        return len(self._queue) - len(self._queue.lstrip(byte))
+
+    def clear(self, keep: int = 0) -> int:
+        """Drop what isn't sent yet, except the next `keep` bytes. Returns how many were dropped."""
+        dropped = len(self._queue[keep:])
+        del self._queue[keep:]
+        return dropped
 
     def pump(self) -> int:
         """Send what fits now. Returns the number of bytes still to be sent."""
         now = time.monotonic()
         self._inside = max(0.0, self._inside - (now - self._at) * self.rate)
         self._at = now
-        n = min(len(self._queue), int(self.window - self._inside))
+        self.send_now(min(len(self._queue), int(self.window - self._inside)))
+        return len(self._queue)
+
+    def send_now(self, n: int):
+        """Send the next n unsent bytes, whether they fit or not."""
         if n > 0:
             self.ser.write(bytes(self._queue[:n]))
             del self._queue[:n]
             self._inside += n
-        return len(self._queue)
 
 
 def settle(ser: serial.Serial, quiet: float = 0.15, max_time: float = 3.0) -> int:

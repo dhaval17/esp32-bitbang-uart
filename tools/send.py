@@ -34,7 +34,7 @@ def main():
     ap.add_argument("command", help="text to send (an end-of-line is added)")
     ap.add_argument("--eol", choices=EOLS, default="lf", help="line ending to send (default: lf)")
     ap.add_argument("--wait", type=float, default=1.5, help="stop after this many quiet seconds (default 1.5)")
-    ap.add_argument("--timeout", type=float, default=30, help="stop after this many seconds in total (default 30)")
+    ap.add_argument("--timeout", type=float, default=30, help="stop this many seconds after sending (default 30)")
     args = ap.parse_args()
 
     try:
@@ -43,16 +43,20 @@ def main():
     except RuntimeError as e:
         sys.exit(str(e))
     sys.stdout.reconfigure(errors="replace")     # some encodings can't show every character
-    out = PacedWriter(s, settings)
+    out = PacedWriter(s, settings, gentle=True)
     out.write(args.command.encode() + EOLS[args.eol])
 
     start = last = time.time()
     try:
         while True:
-            data = s.read(4096)
+            if out.unsent:
+                time.sleep(0.001)       # one character goes out each time
+                data = s.read(s.in_waiting)
+            else:
+                data = s.read(4096)
             now = time.time()
             if out.pump():
-                last = now              # still sending
+                start = last = now      # still sending
             if data:
                 last = now
                 sys.stdout.write(data.decode("utf-8", "replace").replace("\r", ""))

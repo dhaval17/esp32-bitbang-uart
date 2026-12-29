@@ -38,7 +38,8 @@ Wire **device GND → ESP32 GND**, **device TX → GPIO 16**, and (to type)
    You get the waveform with decoded characters, the detected settings with
    a confidence rating, and the decoded text. Record several pins at once
    (e.g. `16,4,5`) to find which one carries data.
-2. Click **Use these settings → Terminal**: read the device and type commands.
+2. Click **Use these settings → Terminal**: read the device and type straight
+   into its shell.
 
 ![Detect tab: router console detected as 57600 8N1](docs/images/gui-detect.png)
 

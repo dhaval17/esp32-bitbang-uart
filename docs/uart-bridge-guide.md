@@ -141,6 +141,29 @@ python3 -m uartkit gui
    commands. **Save capture…** keeps the raw signal for later:
    `python3 -m uartkit analyze capture.json`.
 
+In the terminal you type straight to the device. Every key is sent at once, so
+Tab, the arrow keys and the command history work as far as the device supports
+them, and one key is enough to stop U-Boot. Nothing you type shows up unless the
+device echoes it. If it doesn't, turn on **⋯ → Show what I type**.
+
+| Key | What it does |
+|---|---|
+| Ctrl+C | Goes to the device, and stops a long paste |
+| Ctrl+Shift+C, Ctrl+Shift+V | Copy, paste (Cmd+C, Cmd+V on a Mac) |
+| Ctrl+Shift+F | Find (Cmd+F on a Mac) |
+| Page Up, Page Down, mouse wheel | Scroll. **Latest** goes back to the end |
+| F6 | To the baud rate, and back to the terminal |
+
+- **Times** shows when each line arrived. A saved log has the times too while
+  they are shown.
+- Pasted text goes out at up to 1,000 characters per second, see **Pasting long
+  text** below.
+- Lines that look like an error are red. **⋯ → Highlight errors** turns that off.
+- **⋯** also has **Clear**, **Hex view**, and what **Enter sends** (LF, CR, CRLF
+  or nothing).
+- Programs that use the whole screen, such as `vi` or `top`, don't work here. Use
+  `tools/console.sh` for those.
+
 Without the app, the same detection runs from the command line:
 
 ```bash
@@ -277,15 +300,15 @@ nothing is sent to the device.
 Bridge messages always start with `[bridge]` on their own line, so they can't
 be mistaken for device output.
 
-**Pasting long text.** The app and `tools/send.py` send at the device's own speed,
-so the ESP32 never loses any of it. A plain terminal sends at USB speed: the ESP32
-holds about 16 KB, and anything beyond that is lost. For longer text, paste it in
-parts.
+**Pasting long text.** The app and `tools/send.py` send one character at a time,
+with a small gap after each, up to 1,000 per second. The MT7620 router this was
+tested on can't always keep up without the gap: it dropped or changed a few
+characters in about 2 of 100 lines and printed `ttyS1: 1 input overrun(s)`. With
+the gap, more than 1,000 lines arrived whole. For a file, still compare its size
+with `wc` before you rely on it.
 
-The device can still lose characters itself. The MT7620 router this was tested on
-sometimes dropped or changed a few in a 10 KB paste, and printed `ttyS1: 1 input
-overrun(s)`, although every character left the ESP32 correctly. Check what arrived
-before you rely on it, for example by comparing its size with `wc`.
+A plain terminal sends at USB speed, without gaps. The ESP32 holds about 16 KB, and
+anything beyond that is lost, so paste longer text in parts.
 
 ## Troubleshooting
 

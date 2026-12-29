@@ -12,7 +12,6 @@ Needs a Qt binding (PyQt6, PySide6 or PyQt5), pyqtgraph and numpy
 from __future__ import annotations
 
 import os
-import re
 import sys
 
 import numpy as np
@@ -20,7 +19,6 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets   # works with PyQt6, PySide6 or PyQt5
 
 Qt, QThread, QTimer = QtCore.Qt, QtCore.QThread, QtCore.QTimer
-QFont, QFontDatabase, QTextCursor = QtGui.QFont, QtGui.QFontDatabase, QtGui.QTextCursor
 (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
  QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
  QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
@@ -33,10 +31,10 @@ QFont, QFontDatabase, QTextCursor = QtGui.QFont, QtGui.QFontDatabase, QtGui.QTex
 from .decode import FrameFormat, decode
 from .detect import STANDARD_BAUDS, PinReport, detect
 from .device import Kit, list_ports
+from .gui_terminal import TerminalView, mono_font
 from .port import PC_BAUD
 from .signal import Capture
 
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 DETECT_TAB, TERMINAL_TAB = 0, 1
 TRACE_COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b"]
@@ -59,12 +57,6 @@ class Task(QThread):
             self.result = self.fn()
         except Exception as e:                       # shown to the user
             self.error = str(e) or e.__class__.__name__
-
-
-def mono_font() -> QFont:
-    f = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-    f.setPointSize(10)
-    return f
 
 
 class MainWindow(QMainWindow):
@@ -91,6 +83,10 @@ class MainWindow(QMainWindow):
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(30)
         self.poll_timer.timeout.connect(self.poll)
+        self.send_timer = QTimer(self)          # for text that can't be sent at once
+        self.send_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.send_timer.setInterval(1)
+        self.send_timer.timeout.connect(self.send_more)
 
         self.refresh_ports(select=port)
         self.update_enabled()
@@ -230,41 +226,16 @@ class MainWindow(QMainWindow):
         self.uart_apply_btn.clicked.connect(self.apply_manual)
         row.addWidget(self.uart_apply_btn)
         row.addStretch(1)
-        self.hex_check = QCheckBox("Hex view")
-        row.addWidget(self.hex_check)
-        clear_btn = QPushButton("Clear")
-        clear_btn.clicked.connect(lambda: self.term.clear())
-        row.addWidget(clear_btn)
-        save_btn = QPushButton("Save log…")
-        save_btn.clicked.connect(self.save_log)
-        row.addWidget(save_btn)
         lay.addLayout(row)
 
-        self.term = QPlainTextEdit()
-        self.term.setReadOnly(True)
-        self.term.setFont(mono_font())
-        self.term.setMaximumBlockCount(50000)
-        self.term.setStyleSheet("QPlainTextEdit { background: #111; color: #ddd; }")
-        lay.addWidget(self.term, 1)
-
-        inp = QHBoxLayout()
-        self.input = QLineEdit()
-        self.input.setFont(mono_font())
-        self.input.setPlaceholderText("Type a command and press Enter")
-        self.input.returnPressed.connect(self.send_line)
-        inp.addWidget(self.input, 1)
-        inp.addWidget(QLabel("Line end:"))
-        self.eol_combo = QComboBox()
-        self.eol_combo.addItems(["LF", "CR", "CRLF", "none"])
-        inp.addWidget(self.eol_combo)
-        self.send_btn = QPushButton("Send")
-        self.send_btn.clicked.connect(self.send_line)
-        inp.addWidget(self.send_btn)
-        self.ctrlc_btn = QPushButton("Ctrl+C")
-        self.ctrlc_btn.setToolTip("Send Ctrl+C (interrupt) to the device")
-        self.ctrlc_btn.clicked.connect(lambda: self.send_bytes(b"\x03"))
-        inp.addWidget(self.ctrlc_btn)
-        lay.addLayout(inp)
+        self.terminal = TerminalView()
+        self.terminal.typed.connect(self.send_bytes)
+        self.terminal.interrupted.connect(self.interrupt)
+        self.terminal.save_wanted.connect(self.save_log)
+        lay.addWidget(self.terminal, 1)
+        # Tab goes to the device, so this is the way out of the terminal with the keyboard.
+        f6 = QtGui.QShortcut(QtGui.QKeySequence("F6"), w)
+        f6.activated.connect(self.leave_or_enter_terminal)
         return w
 
     # ------------------------------------------------------------ helpers
@@ -311,8 +282,7 @@ class MainWindow(QMainWindow):
         self.save_btn.setEnabled(self.capture is not None and not busy)
         best = self.selected_report()
         self.apply_btn.setEnabled(connected and not busy and best is not None and best.best is not None)
-        for wdg in (self.uart_apply_btn, self.send_btn, self.ctrlc_btn, self.input):
-            wdg.setEnabled(connected and not busy)
+        self.uart_apply_btn.setEnabled(connected and not busy)
 
     def refresh_ports(self, select: str | None = None):
         current = select or self.port_combo.currentData()
@@ -338,7 +308,7 @@ class MainWindow(QMainWindow):
             return
 
         def work():
-            kit = Kit(port)
+            kit = Kit(port, gentle=True)
             try:
                 info = kit.enter_control()
                 return kit, info, kit.status()
@@ -352,6 +322,8 @@ class MainWindow(QMainWindow):
                                     f"device TX → GPIO{info.get('rx', '?')}, device RX ← GPIO{info.get('tx', '?')}")
             self.set_terminal_fields(status)
             self.statusBar().showMessage(f"Connected to {port}. Device UART: {status}")
+            if self.tabs.currentIndex() == TERMINAL_TAB:
+                self.terminal.setFocus()
 
         self.run_task(work, done, f"Connecting to {port}…")
 
@@ -360,6 +332,7 @@ class MainWindow(QMainWindow):
         kit, self.kit = self.kit, None
         if kit:
             kit.release()
+        self.terminal.set_unsent(0)
         self.conn_label.setText("")
         self.statusBar().showMessage("Disconnected.")
         self.update_enabled()
@@ -376,6 +349,8 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- modes
     def on_tab_changed(self, idx):
+        if idx == TERMINAL_TAB:
+            self.terminal.setFocus()
         self.sync_mode()
 
     def sync_mode(self):
@@ -605,48 +580,46 @@ class MainWindow(QMainWindow):
             return result
 
         def done(result):
-            self.term_note(f"device UART set to {result}")
+            self.terminal.note(f"device UART set to {result}")
             if baud > PC_BAUD:
-                self.term_note(f"this is faster than the ESP32's USB link ({PC_BAUD}): long output will have holes")
+                self.terminal.note(f"this is faster than the ESP32's USB link ({PC_BAUD}): long output will have holes")
             self.statusBar().showMessage(f"Terminal: device UART {result}")
             if then_terminal and self.tabs.currentIndex() != TERMINAL_TAB:
                 self.tabs.blockSignals(True)
                 self.tabs.setCurrentIndex(TERMINAL_TAB)
                 self.tabs.blockSignals(False)
-            self.input.setFocus()
+            self.terminal.setFocus()
 
         self.run_task(work, done, "Applying UART settings…")
-
-    def term_note(self, text: str):
-        self.append_term(f"\n[uart kit] {text}\n")
-
-    def append_term(self, text: str):
-        bar = self.term.verticalScrollBar()
-        at_bottom = bar.value() >= bar.maximum() - 4
-        cur = self.term.textCursor()
-        cur.movePosition(QTextCursor.MoveOperation.End)
-        cur.insertText(text)
-        if at_bottom:
-            bar.setValue(bar.maximum())
 
     def poll(self):
         if not self.kit or self.busy() or self.kit.mode != "bridge":
             return
         try:
             data = self.kit.read_available()
-            self.kit.pump()                     # the rest of a long send
         except Exception as e:
             self.poll_timer.stop()
             self.statusBar().showMessage(f"Serial port error: {e}")
             return
-        if not data:
-            return
-        self.rx_count += len(data)
-        if self.hex_check.isChecked():
-            text = " ".join(f"{b:02x}" for b in data).replace("0a", "0a\n") + " "
-        else:
-            text = ANSI.sub("", data.decode("utf-8", "replace")).replace("\r", "")
-        self.append_term(text)
+        self.show_unsent()
+        if data:
+            self.rx_count += len(data)
+            self.terminal.append(data)
+
+    def show_unsent(self):
+        n = self.kit.unsent
+        self.terminal.set_unsent(n if n > 50 else 0)        # not for the few bytes of an arrow key
+        if n and not self.send_timer.isActive():
+            self.send_timer.start()
+
+    def send_more(self):
+        """Send the next byte of a paste. poll() starts this again if it stopped too early."""
+        try:
+            more = self.kit and not self.busy() and self.kit.mode == "bridge" and self.kit.pump()
+        except Exception:                       # unplugged: poll() says so
+            more = False
+        if not more:
+            self.send_timer.stop()
 
     def send_bytes(self, data: bytes) -> bool:
         if not self.kit or self.busy() or self.kit.mode != "bridge":
@@ -654,22 +627,34 @@ class MainWindow(QMainWindow):
             return False
         try:
             self.kit.write(data)
+            self.show_unsent()
         except Exception as e:
             self.statusBar().showMessage(f"Not sent: {e}")
             return False
         self.tx_count += len(data)
         return True
 
-    def send_line(self):
-        eol = {"LF": b"\n", "CR": b"\r", "CRLF": b"\r\n", "none": b""}[self.eol_combo.currentText()]
-        if self.send_bytes(self.input.text().encode() + eol):
-            self.input.clear()
+    def interrupt(self):
+        """Ctrl+C: also stops a long paste."""
+        if self.kit and not self.busy():
+            self.kit.drop_unsent()
+        self.send_bytes(b"\x03")
+
+    def leave_or_enter_terminal(self):
+        if self.focusWidget() is self.terminal.text:
+            self.baud_combo.setFocus()
+        else:
+            self.terminal.setFocus()
 
     def save_log(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save terminal log", "terminal.log", "Text (*.log *.txt)")
-        if path:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(self.term.toPlainText())
+        if not path:
+            return
+        try:
+            self.terminal.save(path)
+        except OSError as e:
+            QMessageBox.warning(self, "UART Kit", f"The log wasn't saved: {e}")
+        else:
             self.statusBar().showMessage(f"Saved {path}")
 
 

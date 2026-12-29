@@ -39,14 +39,14 @@ class Kit:
     reset would also put junk on the device's RX line).
     """
 
-    def __init__(self, port: str | serial.Serial):
-        """port: its name, or the port from open_port()."""
+    def __init__(self, port: str | serial.Serial, gentle: bool = False):
+        """port: its name, or the port from open_port(). gentle: see PacedWriter."""
         self.ser = open_port(port) if isinstance(port, str) else port
         self.port = self.ser.port
         self._buf = b""
         self.mode = "unknown"                 # or "control", "bridge"
         self.info: dict[str, str] = {}
-        self._tx = PacedWriter(self.ser)
+        self._tx = PacedWriter(self.ser, gentle=gentle)
         self._cancel = threading.Event()
 
     def release(self):
@@ -153,6 +153,9 @@ class Kit:
     # ---- modes ----
     def enter_control(self, timeout: float = 3.0) -> dict[str, str]:
         """Switch to control mode from whatever mode the firmware is in."""
+        # Half of a doubled escape key may be sent (see drop_unsent()): the other half goes first, or
+        # the firmware would take ours for it, and send the device the rest of our command.
+        self._tx.send_now(self._tx.leading(ESC) % 2)
         self._buf = b""
         self.ser.reset_input_buffer()
         self._sync(timeout)                   # fresh data: ends the replay glitch (see port.py)
@@ -246,6 +249,18 @@ class Kit:
         """Send more of what write() was given, as fast as the device takes it.
         Returns the number of bytes still to be sent."""
         return self._tx.pump()
+
+    @property
+    def unsent(self) -> int:
+        """Number of bytes write() was given that are still to be sent."""
+        return self._tx.unsent
+
+    def drop_unsent(self) -> int:
+        """Forget what isn't sent yet. Returns the number of bytes dropped."""
+        # Escape keys are queued in pairs. An odd number at the front means the
+        # first half of a pair is already sent: the other half has to follow, or
+        # the firmware would take the next key as an escape command.
+        return self._tx.clear(keep=self._tx.leading(ESC) % 2)
 
 
 def ensure_bridge(ser: serial.Serial) -> str:
