@@ -53,9 +53,11 @@ def cable(board):
 
 
 @pytest.fixture(scope="session")
-def app():
+def app(tmp_path_factory):
     """The Qt application. Qt is imported here only: the firmware tests also run without it."""
     qt = pytest.importorskip("pyqtgraph.Qt")
+    settings = qt.QtCore.QSettings              # whatever a test does, it can't touch the user's own
+    settings.setPath(settings.Format.NativeFormat, settings.Scope.UserScope, str(tmp_path_factory.mktemp("settings")))
     return qt.QtWidgets.QApplication.instance() or qt.QtWidgets.QApplication([])
 
 

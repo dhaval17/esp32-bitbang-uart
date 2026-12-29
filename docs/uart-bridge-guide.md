@@ -126,20 +126,34 @@ python3 -m uartkit gui
 
 1. Choose the ESP32's port and click **Connect**.
 2. On the **Detect** tab, keep pins at `16` (or list several, e.g. `16,4,5`,
-   to find which pin carries data), click **Capture & detect**, then
-   **power-cycle the device** within the wait time. Recording starts when the
-   device sends something; switching it off and on doesn't count.
+   to find which pin carries data), click **Start recording**, then
+   **power-cycle the device** before the time shown runs out. Recording starts
+   when the device sends something; switching it off and on doesn't count.
+   **Stop** ends it without a result.
 3. The app shows:
+   - the **settings** in big letters: baud rate, frame format, and `inverted` if
+     the polarity is. Below them, how sure that is, or what to check if there was
+     no signal,
    - the **waveform** of each pin, with the decoded characters above the bits
      (red means a framing or parity error),
-   - a **table** per pin: baud rate (standard and measured), polarity, frame
-     format, error rates, how much of it is readable text, and a confidence
-     rating,
-   - the **decoded text** with the best settings, plus the runner-up settings.
-4. Click **Use these settings → Terminal**. The ESP32's UART is set to the
-   detected settings (saved in its flash), and you can read the device and type
-   commands. **Save capture…** keeps the raw signal for later:
+   - the **decoded text** with these settings,
+   - under **Measurements and other candidates**, a table per pin with the
+     measured baud rate, error rates and how much of it is readable text, plus
+     the runner-up settings.
+   If you recorded several pins, the buttons above the waveform choose one.
+4. Click **Open terminal**. The ESP32's UART is set to the detected settings
+   (saved in its flash), and you can read the device and type commands. **Save
+   recording…** keeps the raw signal for later:
    `python3 -m uartkit analyze capture.json`.
+
+**If you unplug the ESP32,** the app says so and connects again by itself when it's
+back. The text in the terminal stays. **Cancel** stops the waiting.
+
+The terminal also goes on while the **Detect** tab is open. Only during a
+recording, what the device prints isn't shown there.
+
+The app remembers its window size, the port and your choices for the next time. It
+doesn't connect until you click **Connect**.
 
 In the terminal you type straight to the device. Every key is sent at once, so
 Tab, the arrow keys and the command history work as far as the device supports

@@ -6,6 +6,7 @@ import math
 import re
 import threading
 import time
+from dataclasses import dataclass
 
 import serial
 import serial.tools.list_ports
@@ -25,11 +26,39 @@ class KitError(RuntimeError):
     pass
 
 
-def list_ports() -> list[tuple[str, str]]:
-    """(device, description) for each serial port, likely ESP32 adapters first."""
+@dataclass(frozen=True)
+class Port:
+    """A serial port, with what it takes to recognise it after unplugging."""
+    device: str                                 # "/dev/ttyUSB0"
+    name: str = ""                              # "CP2102 USB to UART Bridge Controller"
+    usb: tuple[int, int, str] | None = None     # vendor, product, serial number
+    socket: str | None = None                   # e.g. "1-7.3"
+
+
+def usb_ports() -> list[Port]:
+    """The USB serial ports, likely ESP32 adapters first."""
+    ports = []
+    for p in serial.tools.list_ports.comports():
+        if p.vid is None:                       # a PC can list 30 built-in ports that lead nowhere
+            continue
+        name = p.description or ""
+        first, _, second = name.partition(" - ")
+        if first == second:                     # Linux joins the names of the product and the interface
+            name = first
+        ports.append(Port(p.device, name, (p.vid, p.pid, p.serial_number or ""), p.location))
     likely = ("CP210", "CH340", "CH910", "FTDI", "USB Serial", "UART", "JTAG", "ESP")
-    ports = [(p.device, p.description or "") for p in serial.tools.list_ports.comports()]
-    return sorted(ports, key=lambda p: (not any(k.lower() in p[1].lower() for k in likely), p[0]))
+    return sorted(ports, key=lambda p: (not any(k.lower() in p.name.lower() for k in likely), p.device))
+
+
+def find_again(last: Port, ports: list[Port]) -> Port | None:
+    """The one in `ports` that is `last` plugged in again, or None if none surely is.
+
+    Many adapters have the same serial number on every board. So it also has to be
+    in the same socket, or have the same port name.
+    """
+    same = [p for p in ports if p.usb == last.usb]
+    return next((p for p in same if p.socket is not None and p.socket == last.socket),
+                next((p for p in same if p.device == last.device), None))
 
 
 class Kit:
@@ -193,6 +222,10 @@ class Kit:
         thread: its capture() call raises KitError within about half a second."""
         self._cancel.set()
 
+    def forget_cancel(self):
+        """Call this before a new capture: a cancel() that came too late for the last one doesn't count."""
+        self._cancel.clear()
+
     def _capture(self, pins, ms: int, wait_ms: int, edges: int) -> Capture:
         pin_list = ",".join(str(p) for p in pins)
         armed = self.command(f"CAPTURE pins={pin_list} ms={ms} wait_ms={wait_ms} edges={edges}")
@@ -261,6 +294,21 @@ class Kit:
         # first half of a pair is already sent: the other half has to follow, or
         # the firmware would take the next key as an escape command.
         return self._tx.clear(keep=self._tx.leading(ESC) % 2)
+
+
+def in_control(kit: Kit, work):
+    """Do some work in control mode, then go back to bridge mode, also if it failed."""
+    try:
+        kit.enter_control()
+        result = work()
+    except Exception:
+        try:
+            kit.bridge()
+        except Exception:                       # kit.mode tells; the first error says more
+            pass
+        raise
+    kit.bridge()
+    return result
 
 
 def ensure_bridge(ser: serial.Serial) -> str:

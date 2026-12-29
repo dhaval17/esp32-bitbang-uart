@@ -24,14 +24,18 @@ def warnings(monkeypatch):
 
 
 @pytest.fixture
-def window(app, warnings):
+def window(app, warnings, tmp_path, monkeypatch):
     windows = []
+    path = str(tmp_path / "settings.ini")           # not the user's own
+    monkeypatch.setattr(gui, "settings_store",
+                        lambda: gui.QtCore.QSettings(path, gui.QtCore.QSettings.Format.IniFormat), raising=False)
 
     def make(port=None, tab=gui.DETECT_TAB):
         w = gui.MainWindow(port)
         windows.append(w)
         w.show()
-        w.tabs.setCurrentIndex(tab)
+        if tab is not None:
+            w.tabs.setCurrentIndex(tab)
         if port:
             w.toggle_connect()
             settle(app, w)
@@ -60,7 +64,7 @@ def type_line(app, w, text):
 def test_connecting_while_the_esp32_is_still_starting(app, window, warnings, board):
     b = board(boot=0.7)                     # what is sent before that is lost
     w = window(b.port)
-    assert "Connected: firmware v2.1" in w.conn_label.text() and warnings == []
+    assert "Connected: 115200 8N1, firmware v2.1" in w.conn_label.text() and warnings == []
     assert bytes(b.received) == b""
 
 
@@ -77,7 +81,7 @@ def test_disconnecting_from_the_terminal_sends_nothing_to_the_device(app, window
 def test_terminal_opened_during_a_capture_works_afterwards(app, window, board):
     b = board(realtime=1)
     w = window(b.port)
-    w.wait_spin.setValue(1)
+    w.detect_view.wait_spin.setValue(1)
     w.start_capture()
     spin(app, 0.2)
     w.tabs.setCurrentIndex(gui.TERMINAL_TAB)
@@ -110,10 +114,13 @@ def test_what_the_device_sends_is_shown(app, window, board):
     assert wait_until(app, lambda: shown(w.terminal) == "# ls\nbin\n# ")
 
 
-@pytest.mark.parametrize("connected", [True, False])
-def test_typing_that_cannot_be_sent_is_reported(app, window, board, connected):
-    b = board()
-    w = window(b.port if connected else None)       # Detect tab: the firmware is in control mode
+@pytest.mark.parametrize("recording", [True, False])
+def test_typing_that_cannot_be_sent_is_reported(app, window, board, recording):
+    b = board(realtime=1)
+    w = window(b.port if recording else None)
+    if recording:
+        w.start_capture()
+        spin(app, 0.3)
     type_line(app, w, "reboot")
     assert "Not sent" in w.statusBar().currentMessage() and bytes(b.received) == b""
 
@@ -177,17 +184,16 @@ def test_the_text_is_not_drawn_again_for_every_pasted_character(app, window, boa
     assert len(reads) < 100
 
 
-def test_a_paste_goes_on_when_the_terminal_is_opened_again(app, window, board):
+def test_a_paste_goes_on_after_a_recording(app, window, board):
     b = board()
     w = window(b.port, gui.TERMINAL_TAB)
+    w.detect_view.wait_spin.setValue(1)
     app.clipboard().setText("x" * 500)
     press(w.terminal, "V", CTRL | SHIFT)
     w.tabs.setCurrentIndex(gui.DETECT_TAB)
-    settle(app, w)
-    spin(app, 0.1)
-    assert len(b.received) < 200
-    w.tabs.setCurrentIndex(gui.TERMINAL_TAB)
-    assert wait_until(app, lambda: bytes(b.received) == b"x" * 500)
+    w.start_capture()
+    assert w.busy() and len(b.received) < 200
+    assert wait_until(app, lambda: bytes(b.received) == b"x" * 500, 10)
 
 
 def test_a_long_paste_arrives_completely(app, window, board):
@@ -276,7 +282,7 @@ def test_a_real_uart_is_preferred_to_a_clock(app, window):
     cap = Capture(240e6, [4, 16], 3, [], [], [clock, uart])
     w = window()
     w.show_results(cap, gui.detect(cap))
-    assert w.selected_report().pin == 16
+    assert w.detect_view.selected_report().pin == 16
 
 
 def test_a_full_buffer_is_mentioned(app, window):

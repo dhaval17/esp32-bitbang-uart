@@ -182,15 +182,16 @@ python3 -c "import serial, pyqtgraph, numpy; from pyqtgraph.Qt import QtCore; pr
 python3 -m uartkit gui /dev/ttyUSB0
 ```
 
-The port is optional: without it, choose it from the list in the window.
+The port is optional: without it, choose it from the list in the window. The
+list shows USB ports only, and follows what you plug in.
 
-1. Click **Connect**. The top bar shows
-   `Connected: firmware v2.1, device TX → GPIO16, device RX ← GPIO17`.
+1. Click **Connect**. The top bar shows a green dot and
+   `Connected: 115200 8N1, firmware v2.1`.
 2. Nothing is wired to the ESP32 yet, so there's nothing to detect. Next, wire
    it to your target device: [uart-bridge-guide.md](uart-bridge-guide.md),
    steps 3 (find the pins) and 4 (wire it up).
-3. Then on the **Detect** tab click **Capture & detect** and power-cycle the
-   device. When the settings appear, click **Use these settings → Terminal**.
+3. Then on the **Detect** tab click **Start recording** and power-cycle the
+   device. When the settings appear, click **Open terminal**.
    Details are in step 5 of the bridge guide.
 
 **Optional (Linux): add it to your app list.** This puts UART Kit, with its

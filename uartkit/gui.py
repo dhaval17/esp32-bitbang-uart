@@ -11,35 +11,38 @@ Needs a Qt binding (PyQt6, PySide6 or PyQt5), pyqtgraph and numpy
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 
-import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets   # works with PyQt6, PySide6 or PyQt5
 
 Qt, QThread, QTimer = QtCore.Qt, QtCore.QThread, QtCore.QTimer
-(QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
- QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
- QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
- QWidget) = (getattr(QtWidgets, n) for n in (
-    "QAbstractItemView", "QApplication", "QCheckBox", "QComboBox", "QDoubleSpinBox", "QFileDialog",
-    "QGroupBox", "QHBoxLayout", "QHeaderView", "QLabel", "QLineEdit", "QMainWindow", "QMessageBox",
-    "QPlainTextEdit", "QProgressBar", "QPushButton", "QSplitter", "QTableWidget", "QTableWidgetItem",
-    "QTabWidget", "QVBoxLayout", "QWidget"))
+(QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+ QPushButton, QTabWidget, QVBoxLayout, QWidget) = (getattr(QtWidgets, n) for n in (
+    "QApplication", "QCheckBox", "QComboBox", "QFileDialog", "QHBoxLayout", "QLabel", "QMainWindow",
+    "QMessageBox", "QPushButton", "QTabWidget", "QVBoxLayout", "QWidget"))
 
-from .decode import FrameFormat, decode
 from .detect import STANDARD_BAUDS, PinReport, detect
-from .device import Kit, list_ports
-from .gui_terminal import TerminalView, mono_font
-from .port import PC_BAUD
+from .device import Kit, Port, find_again, in_control, usb_ports
+from .gui_detect import DetectView
+from .gui_look import colours, set_main
+from .gui_terminal import TerminalView
+from .port import PC_BAUD, PORT_ERRORS
 from .signal import Capture
 
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 DETECT_TAB, TERMINAL_TAB = 0, 1
-TRACE_COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b"]
-MAX_LABELS = 400
 MIN_BAUD, MAX_BAUD = 300, 5000000      # what the firmware accepts
+LOOK_MS = 500               # look for ports
+GIVE_UP_AFTER = 30.0        # s. An ESP32 that is back but can't be used for so long has another problem
+
+
+def settings_store() -> QtCore.QSettings:
+    """Where the window's size and the choices in it are kept, on this PC only."""
+    return QtCore.QSettings("uartkit", "uartkit")
 
 
 class Task(QThread):
@@ -50,22 +53,33 @@ class Task(QThread):
         super().__init__(parent)
         self.fn = fn
         self.result = None
-        self.error: str | None = None
+        self.error: Exception | None = None
 
     def run(self):
         try:
             self.result = self.fn()
         except Exception as e:                       # shown to the user
-            self.error = str(e) or e.__class__.__name__
+            self.error = e
+
+
+def reason(e: Exception) -> str:
+    return str(e) or e.__class__.__name__
 
 
 class MainWindow(QMainWindow):
     def __init__(self, port: str | None = None):
         super().__init__()
         self.setWindowTitle("UART Kit")
-        self.kit: Kit | None = None
-        self.capture: Capture | None = None
-        self.reports: list[PinReport] = []
+        self.kit: Kit | None = None             # only while connected
+        self.ports: list[Port] = []             # what can be chosen
+        self.given = port                       # on the command line: may be another kind of port
+        self.port: Port | None = None           # the latest one we connected to
+        self.settings = ""                      # of the device's UART, e.g. "57600 8N1"
+        self.connecting = False
+        self.lost = False                       # self.port was unplugged or stopped answering: get it back
+        self.left = False                       # ... and was gone from the list since then
+        self.back_since: float | None = None    # ... and has been there again since then
+        self.stopped = False                    # the latest recording, by the user
         self.task: Task | None = None
         self.rx_count = 0
         self.tx_count = 0
@@ -88,113 +102,72 @@ class MainWindow(QMainWindow):
         self.send_timer.setInterval(1)
         self.send_timer.timeout.connect(self.send_more)
 
-        self.refresh_ports(select=port)
+        self.preferred = os.path.realpath(port) if port else ""     # the port to choose, when it's there
+        self.restore()
+        self.look_timer = QTimer(self)
+        self.look_timer.setInterval(LOOK_MS)
+        self.look_timer.timeout.connect(self.look)
+        self.look_timer.start()
+        self.look()
         self.update_enabled()
-        self.statusBar().showMessage("Not connected. Choose the ESP32's port and click Connect.")
+        self.statusBar().showMessage("Choose the ESP32's port and click Connect.")
+
+    # -------------------------------------------------------- what is remembered
+    def restore(self):
+        """Size and choices as they were the last time."""
+        self.resize(QtCore.QSize(1280, 860).boundedTo(QApplication.primaryScreen().availableSize()))
+        store = settings_store()
+        geometry = store.value("geometry")
+        if isinstance(geometry, QtCore.QByteArray):
+            self.restoreGeometry(geometry)
+        try:
+            saved = json.loads(store.value("window"))
+        except (TypeError, ValueError):         # the first time, or damaged
+            return
+        if not isinstance(saved, dict):
+            return
+        for name, use in (("port", lambda port: setattr(self, "preferred", self.preferred or str(port))),
+                          ("tab", lambda tab: self.tabs.setCurrentIndex(tab)),
+                          ("detect", lambda options: self.detect_view.set_options(**options)),
+                          ("terminal", lambda options: self.terminal.set_options(**options))):
+            try:
+                use(saved[name])
+            except (KeyError, TypeError, ValueError):       # from another version
+                pass
+
+    def remember(self):
+        store = settings_store()
+        store.setValue("geometry", self.saveGeometry())
+        store.setValue("window", json.dumps({
+            "port": self.port_combo.currentData() or self.preferred, "tab": self.tabs.currentIndex(),
+            "detect": self.detect_view.options(), "terminal": self.terminal.options()}))
 
     # ------------------------------------------------------------------ UI
     def _build_connection_bar(self):
         bar = QHBoxLayout()
         bar.addWidget(QLabel("ESP32 port:"))
         self.port_combo = QComboBox()
-        self.port_combo.setMinimumWidth(320)
-        bar.addWidget(self.port_combo)
-        self.refresh_btn = QPushButton("Refresh")
-        self.refresh_btn.clicked.connect(lambda: self.refresh_ports())
-        bar.addWidget(self.refresh_btn)
+        self.port_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.port_combo.setMinimumContentsLength(16)        # long names are cut off in a small window
+        self.port_combo.setMaximumWidth(420)
+        bar.addWidget(self.port_combo, 1)
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.clicked.connect(self.toggle_connect)
         bar.addWidget(self.connect_btn)
         self.conn_label = QLabel("")
+        self.conn_label.setWordWrap(True)
+        self.conn_label.setMinimumWidth(200)
         bar.addWidget(self.conn_label, 1)
         return bar
 
     def _build_detect_tab(self):
-        w = QWidget()
-        lay = QVBoxLayout(w)
-
-        warn = QLabel("3.3 V logic only. Never connect the device's VCC. RS-232 signals (±12 V) "
-                      "need a level converter: they will damage the ESP32.")
-        warn.setStyleSheet("color: #9a5b00;")
-        warn.setWordWrap(True)
-        lay.addWidget(warn)
-
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Pins:"))
-        self.pins_edit = QLineEdit("16")
-        self.pins_edit.setMaximumWidth(120)
-        self.pins_edit.setToolTip("GPIOs to record, comma-separated (up to 7). Device TX normally "
-                                  "goes to GPIO 16. Add other GPIOs to find which pin carries data.")
-        row.addWidget(self.pins_edit)
-        row.addWidget(QLabel("Record for (s):"))
-        self.rec_spin = QDoubleSpinBox()
-        self.rec_spin.setRange(0.2, 30)
-        self.rec_spin.setValue(3)
-        row.addWidget(self.rec_spin)
-        row.addWidget(QLabel("Wait for signal up to (s):"))
-        self.wait_spin = QDoubleSpinBox()
-        self.wait_spin.setRange(1, 120)
-        self.wait_spin.setValue(20)
-        row.addWidget(self.wait_spin)
-        self.capture_btn = QPushButton("Capture && detect")
-        self.capture_btn.setDefault(True)
-        self.capture_btn.clicked.connect(self.start_capture)
-        row.addWidget(self.capture_btn)
-        self.load_btn = QPushButton("Load capture…")
-        self.load_btn.clicked.connect(self.load_capture)
-        row.addWidget(self.load_btn)
-        self.save_btn = QPushButton("Save capture…")
-        self.save_btn.clicked.connect(self.save_capture)
-        row.addWidget(self.save_btn)
-        row.addStretch(1)
-        lay.addLayout(row)
-
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 0)
-        self.progress.setVisible(False)
-        lay.addWidget(self.progress)
-
-        split = QSplitter(Qt.Orientation.Vertical)
-        self.plot = pg.PlotWidget(background="w")
-        self.plot.setLabel("bottom", "time", units="s")
-        self.plot.showGrid(x=True, y=False, alpha=0.2)
-        self.plot.setMouseEnabled(x=True, y=False)
-        split.addWidget(self.plot)
-
-        self.table = QTableWidget(0, 11)
-        self.table.setHorizontalHeaderLabels(
-            ["Pin", "Activity", "Polarity", "Baud", "Measured", "Format", "Frames checked",
-             "Framing err", "Parity err", "Text", "Confidence"])
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.verticalHeader().setVisible(False)
-        self.table.itemSelectionChanged.connect(self.on_pin_selected)
-        split.addWidget(self.table)
-
-        prev_box = QGroupBox("Decoded text (selected pin, best settings)")
-        pl = QVBoxLayout(prev_box)
-        self.alt_label = QLabel("")
-        self.alt_label.setWordWrap(True)
-        pl.addWidget(self.alt_label)
-        self.preview = QPlainTextEdit()
-        self.preview.setReadOnly(True)
-        self.preview.setFont(mono_font())
-        pl.addWidget(self.preview)
-        split.addWidget(prev_box)
-        split.setSizes([300, 150, 250])
-        lay.addWidget(split, 1)
-
-        bottom = QHBoxLayout()
-        self.result_label = QLabel("Click “Capture & detect”, then power-cycle the device "
-                                   "(or make it print something).")
-        bottom.addWidget(self.result_label, 1)
-        self.apply_btn = QPushButton("Use these settings → Terminal")
-        self.apply_btn.clicked.connect(self.apply_detected)
-        bottom.addWidget(self.apply_btn)
-        lay.addLayout(bottom)
-        return w
+        self.detect_view = DetectView()
+        self.detect_view.record_wanted.connect(self.start_capture)
+        self.detect_view.stop_wanted.connect(self.stop_capture)
+        self.detect_view.terminal_wanted.connect(self.apply_detected)
+        self.detect_view.load_wanted.connect(self.load_capture)
+        self.detect_view.save_wanted.connect(self.save_capture)
+        return self.detect_view
 
     def _build_terminal_tab(self):
         w = QWidget()
@@ -242,11 +215,12 @@ class MainWindow(QMainWindow):
     def busy(self) -> bool:
         return self.task is not None
 
-    def run_task(self, fn, on_done, message: str, show_progress=False):
+    def run_task(self, fn, on_done, message: str, on_error=None) -> bool:
+        """Run fn() in the background, then on_done(result) or on_error(exception).
+        False: something else is running, so this doesn't."""
         if self.busy():
-            return
+            return False
         self.statusBar().showMessage(message)
-        self.progress.setVisible(show_progress)
         task = self.task = Task(fn, self)
 
         def finished():
@@ -255,77 +229,171 @@ class MainWindow(QMainWindow):
             if self.task is not task:           # the window was closed meanwhile
                 return
             self.task = None                    # from here on, the next task can start
-            self.progress.setVisible(False)
+            self.detect_view.rest()
             if task.error is None:
                 on_done(task.result)
-                self.sync_mode()
             else:
-                self.statusBar().showMessage(f"Error: {task.error}")
-                QMessageBox.warning(self, "UART Kit", task.error)
-                if self.kit and self.kit.mode != "unknown":     # else it isn't answering: don't insist
-                    self.sync_mode()
+                (on_error or self.show_error)(task.error)
             self.update_enabled()
 
         task.finished.connect(finished)
         task.start()
         self.update_enabled()
+        return True
+
+    def control_task(self, work, on_done, message: str, on_error=None) -> bool:
+        """Run work() in the background, with the firmware in control mode. Afterwards the terminal goes on."""
+        self.poll()                             # entering control mode throws away what is waiting
+        kit = self.kit
+        if not kit:
+            return False
+
+        def failed(e):
+            if kit.mode == "bridge":
+                (on_error or self.show_error)(e)
+            else:
+                self.lose(unplugged=isinstance(e, PORT_ERRORS))
+        return self.run_task(lambda: in_control(kit, work), on_done, message, failed)
+
+    def show_error(self, e: Exception):
+        self.statusBar().showMessage(f"Error: {reason(e)}")
+        QMessageBox.warning(self, "UART Kit", reason(e))
 
     def update_enabled(self):
         connected = self.kit is not None
         busy = self.busy()
-        self.connect_btn.setText("Disconnect" if connected else "Connect")
-        self.connect_btn.setEnabled(not busy)
-        self.port_combo.setEnabled(not connected and not busy)
-        self.refresh_btn.setEnabled(not connected and not busy)
-        self.capture_btn.setEnabled(connected and not busy)
-        self.load_btn.setEnabled(not busy)
-        self.save_btn.setEnabled(self.capture is not None and not busy)
-        best = self.selected_report()
-        self.apply_btn.setEnabled(connected and not busy and best is not None and best.best is not None)
+        self.connect_btn.setText("Disconnect" if connected else "Cancel" if self.lost else "Connect")
+        self.connect_btn.setEnabled(self.lost or not busy and (connected or bool(self.ports)))
+        self.port_combo.setEnabled(not connected and not busy and not self.lost)
+        self.show_connection()
+        self.detect_view.set_ready(connected, busy)
         self.uart_apply_btn.setEnabled(connected and not busy)
 
-    def refresh_ports(self, select: str | None = None):
-        current = select or self.port_combo.currentData()
-        self.port_combo.clear()
-        for dev, desc in list_ports():
-            self.port_combo.addItem(f"{dev}  —  {desc}" if desc else dev, dev)
-        if current:
-            i = self.port_combo.findData(current)
-            if i >= 0:
-                self.port_combo.setCurrentIndex(i)
-            elif select:
-                self.port_combo.addItem(select, select)
-                self.port_combo.setCurrentIndex(self.port_combo.count() - 1)
-
     # -------------------------------------------------------- connection
+    def look(self):
+        """See which ports there are, unless one is in use. If ours was lost, connect again when it's back."""
+        if self.kit or self.busy():
+            return
+        try:
+            ports = usb_ports()
+        except Exception:                       # pyserial trips over a port that goes away just then
+            return
+        if self.given and not any(os.path.realpath(p.device) == os.path.realpath(self.given) for p in ports):
+            if sys.platform == "win32" or os.path.exists(self.given):
+                ports.append(Port(self.given))
+        self.list_ports(ports)
+        if self.lost:
+            port, now = find_again(self.port, ports), time.monotonic()
+            if port is None:
+                self.left, self.back_since = True, None
+            elif self.back_since is None:       # the system may not have set its permissions yet
+                self.back_since = now
+            else:
+                self.connect_to(port)
+        self.update_enabled()
+
+    def list_ports(self, ports: list[Port]):
+        if ports == self.ports:
+            return
+        chosen = self.port_combo.currentData() or self.preferred
+        self.ports = ports
+        self.port_combo.clear()
+        for p in ports:
+            self.port_combo.addItem(f"{p.device}  —  {p.name}" if p.name else p.device, p.device)
+        self.port_combo.setCurrentIndex(max(0, self.port_combo.findData(chosen)))
+
+    def show_connection(self):
+        """Say how things stand, next to the button."""
+        look = colours(self)
+        dot = look.quiet
+        if self.kit:
+            dot = look.good
+            text = f"Connected: {self.settings}, firmware v{self.kit.info.get('uartkit', '?')}"
+        elif self.lost and self.back_since is None and self.left:
+            dot = look.bad
+            text = "ESP32 unplugged. Plug it back in to go on."
+        elif self.lost:
+            dot = look.fair
+            text = "The ESP32 is back. Connecting…" if self.left else "The ESP32 stopped answering. Trying again…"
+        elif self.connecting:
+            dot = look.fair
+            text = "Connecting…"
+        else:
+            text = "Not connected" if self.ports else "Plug in your ESP32 with a USB cable."
+        self.conn_label.setText(f"<span style='color: {dot}'>●</span> {text}")
+        set_main(self.connect_btn, not self.kit and not self.lost)
+
     def toggle_connect(self):
         if self.kit:
             self.disconnect_kit()
-            return
-        port = self.port_combo.currentData()
-        if not port:
-            QMessageBox.information(self, "UART Kit", "No serial port found. Plug in the ESP32 and click Refresh.")
-            return
+        elif self.lost:                         # don't wait for it any longer
+            self.lost = False
+            self.statusBar().showMessage("Disconnected.")
+            self.update_enabled()
+        else:
+            port = next((p for p in self.ports if p.device == self.port_combo.currentData()), None)
+            if port:
+                self.connect_to(port)
+
+    def connect_to(self, port: Port):
+        again = self.lost
+        self.connecting = True
 
         def work():
-            kit = Kit(port, gentle=True)
+            kit = Kit(port.device, gentle=True)
             try:
-                info = kit.enter_control()
-                return kit, info, kit.status()
+                kit.enter_control()
+                settings = kit.status()
+                kit.bridge()
+                return kit, settings
             except Exception:
-                kit.close()
+                kit.release()
                 raise
 
         def done(res):
-            self.kit, info, status = res
-            self.conn_label.setText(f"Connected: firmware v{info.get('uartkit', '?')}, "
-                                    f"device TX → GPIO{info.get('rx', '?')}, device RX ← GPIO{info.get('tx', '?')}")
-            self.set_terminal_fields(status)
-            self.statusBar().showMessage(f"Connected to {port}. Device UART: {status}")
-            if self.tabs.currentIndex() == TERMINAL_TAB:
+            self.connecting = False
+            kit, settings = res
+            if again and not self.lost:         # cancelled meanwhile
+                kit.release()
+                return
+            self.kit, self.port, self.settings, self.lost = kit, port, settings, False
+            self.port_combo.setCurrentIndex(self.port_combo.findData(port.device))
+            self.conn_label.setToolTip(f"Device TX → GPIO{kit.info.get('rx', '?')}, "
+                                       f"device RX ← GPIO{kit.info.get('tx', '?')}")
+            self.set_terminal_fields(settings)
+            self.detect_view.set_board(int(kit.info.get("rx", 16)))
+            self.poll_timer.start()
+            self.statusBar().showMessage(f"Connected to {port.device}. Device UART: {settings}")
+            if again:
+                self.terminal.note(f"connected again, device UART {settings}")
+            elif self.tabs.currentIndex() == TERMINAL_TAB:
                 self.terminal.setFocus()
 
-        self.run_task(work, done, f"Connecting to {port}…")
+        def failed(e):
+            self.connecting = False
+            if not again:
+                self.update_enabled()
+                self.show_error(e)
+            if not self.lost:
+                return
+            self.conn_label.setToolTip(reason(e))
+            if time.monotonic() - self.back_since > GIVE_UP_AFTER:
+                self.lost = False
+                self.statusBar().showMessage(f"Could not connect again: {reason(e)}")
+
+        self.run_task(work, done, f"Connecting to {port.device}…", on_error=failed)
+
+    def lose(self, unplugged: bool):
+        """The ESP32 is gone. Wait for it to come back."""
+        self.poll_timer.stop()
+        kit, self.kit = self.kit, None
+        kit.close()                             # at once, or it gets another name when it comes back
+        self.lost, self.left, self.back_since = True, unplugged, None
+        self.conn_label.setToolTip("")
+        self.terminal.set_unsent(0)
+        self.terminal.note("ESP32 unplugged" if unplugged else "the ESP32 stopped answering")
+        self.statusBar().showMessage("The connection to the ESP32 is lost. It comes back by itself.")
+        self.update_enabled()
 
     def disconnect_kit(self):
         self.poll_timer.stop()
@@ -333,205 +401,110 @@ class MainWindow(QMainWindow):
         if kit:
             kit.release()
         self.terminal.set_unsent(0)
-        self.conn_label.setText("")
+        self.conn_label.setToolTip("")
         self.statusBar().showMessage("Disconnected.")
         self.update_enabled()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.Type.PaletteChange and hasattr(self, "look_timer"):
+            self.show_connection()
+
     def closeEvent(self, event):
+        self.remember()
+        self.look_timer.stop()
         if self.task is not None:
             self.hide()                         # stopping can take a moment
             task, self.task = self.task, None
             if self.kit:
                 self.kit.cancel()
             task.wait()                         # two threads must not use the port at once
+            if self.connecting and task.result:
+                task.result[0].release()
         self.disconnect_kit()
         super().closeEvent(event)
 
-    # --------------------------------------------------------------- modes
     def on_tab_changed(self, idx):
         if idx == TERMINAL_TAB:
             self.terminal.setFocus()
-        self.sync_mode()
-
-    def sync_mode(self):
-        """Put the firmware in the mode the open tab needs. While a task is
-        running this does nothing; it is called again when the task ends."""
-        if not self.kit or self.busy():
-            return
-        if self.tabs.currentIndex() == TERMINAL_TAB:
-            self.go_bridge()
-        else:
-            self.go_control()
-
-    def go_bridge(self):
-        if self.kit.mode == "bridge":
-            self.poll_timer.start()
-            return
-        self.run_task(self.kit.bridge,
-                      lambda _: self.statusBar().showMessage(f"Terminal: device UART {self.terminal_settings_text()}"),
-                      "Switching to terminal…")
-
-    def go_control(self):
-        self.poll_timer.stop()
-        if self.kit.mode == "control":
-            return
-        self.run_task(self.kit.enter_control, lambda _: self.statusBar().showMessage("Ready to capture."),
-                      "Switching to capture mode…")
 
     # ------------------------------------------------------------- detect
     def start_capture(self):
+        view, kit = self.detect_view, self.kit
         try:
-            pins = [int(p) for p in self.pins_edit.text().replace(" ", "").split(",") if p]
+            pins = [int(p) for p in view.pins_edit.text().replace(" ", "").split(",") if p]
         except ValueError:
             QMessageBox.warning(self, "UART Kit", "Pins must be GPIO numbers separated by commas, e.g. 16 or 16,4,5")
             return
         if not pins or len(pins) > 7:
             QMessageBox.warning(self, "UART Kit", "Give 1 to 7 pins.")
             return
-        rec_ms = int(self.rec_spin.value() * 1000)
-        wait_ms = int(self.wait_spin.value() * 1000)
-        kit = self.kit
-        self.poll_timer.stop()
+        seconds, wait = view.rec_spin.value(), view.wait_spin.value()
+        self.stopped = False
+        kit.forget_cancel()
 
+        def done(cap):
+            self.terminal.note("output during the recording isn't shown here")
+            if self.stopped:
+                self.statusBar().showMessage("Recording stopped.")
+            else:
+                self.work_out(lambda: cap)
+
+        def failed(e):
+            if self.stopped:
+                done(None)
+            else:
+                self.show_error(e)
+
+        if self.control_task(lambda: kit.capture(pins, ms=int(seconds * 1000), wait_ms=int(wait * 1000)),
+                             done, "Recording…", failed):
+            view.begin(pins, seconds, wait)
+
+    def stop_capture(self):
+        self.stopped = True
+        if self.kit:
+            self.kit.cancel()
+
+    def work_out(self, get_capture):
+        """Find the settings in a recording, and show them."""
         def work():
-            if kit.mode != "control":
-                kit.enter_control()
-            cap = kit.capture(pins, ms=rec_ms, wait_ms=wait_ms)
+            cap = get_capture()
             return cap, detect(cap)
 
-        self.run_task(work, lambda res: self.show_results(*res),
-                      f"Waiting up to {self.wait_spin.value():g} s for a signal on GPIO "
-                      f"{', '.join(map(str, pins))}: power-cycle the device or make it print now…",
-                      show_progress=True)
+        if self.run_task(work, lambda res: self.show_results(*res), "Working out the settings…"):
+            self.detect_view.working("Working out the settings…")
 
     def load_capture(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load capture", "", "UART kit captures (*.json);;All files (*)")
-        if not path:
-            return
-
-        def work():
-            cap = Capture.load(path)
-            return cap, detect(cap)
-
-        self.run_task(work, lambda res: self.show_results(*res), f"Loading {path}…")
+        path, _ = QFileDialog.getOpenFileName(self, "Open recording", "", "UART kit recordings (*.json);;All files (*)")
+        if path:
+            self.work_out(lambda: Capture.load(path))
 
     def save_capture(self):
-        if not self.capture:
+        path, _ = QFileDialog.getSaveFileName(self, "Save recording", "capture.json", "UART kit recordings (*.json)")
+        if not path:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save capture", "capture.json", "UART kit captures (*.json)")
-        if path:
-            self.capture.save(path)
+        try:
+            self.detect_view.capture.save(path)
+        except OSError as e:
+            QMessageBox.warning(self, "UART Kit", f"The recording wasn't saved: {e}")
+        else:
             self.statusBar().showMessage(f"Saved {path}")
 
     def show_results(self, cap: Capture, reports: list[PinReport]):
-        self.capture, self.reports = cap, reports
-        self.table.setRowCount(len(reports))
-        for row, rep in enumerate(reports):
-            b = rep.best
-            cells = [
-                f"GPIO{rep.pin}",
-                f"{rep.edges} edges" if rep.active else "none",
-                ("inverted" if rep.invert else "normal") if rep.invert is not None else "",
-                str(rep.baud or ""),
-                f"{rep.baud_measured:.0f} ({rep.baud_error:+.1%})" if rep.baud_measured else "",
-                str(b.fmt) if b else "",
-                str(b.frames) if b else "",
-                f"{b.framing_err:.1%}" if b else "",
-                f"{b.parity_err:.1%}" if b else "",
-                f"{b.printable:.0%}" if b else "",
-                rep.confidence if b else (rep.note or ""),
-            ]
-            for col, text in enumerate(cells):
-                item = QTableWidgetItem(text)
-                if col == 10 and b:
-                    item.setForeground(pg.mkColor({"high": "#1a7f37", "medium": "#9a6700"}.get(rep.confidence, "#cf222e")))
-                self.table.setItem(row, col, item)
-        # A note next to a result means it's probably not a UART (a clock, say).
-        best_row = max(range(len(reports)), key=lambda i: (reports[i].best is not None, not reports[i].note,
-                                                           -(reports[i].best.score if reports[i].best else 0)),
-                       default=0)
-        self.table.selectRow(best_row)
-        n = len(cap.ts)
-        self.statusBar().showMessage(f"Captured {n} edges over {cap.duration:.2f} s on pins {cap.pins}"
+        self.detect_view.show_results(cap, reports)
+        self.statusBar().showMessage(f"Recorded {len(cap.ts)} edges over {cap.duration:.2f} s on pins {cap.pins}"
                                      + (f", {cap.gaps} blind gaps" if cap.gaps else "")
                                      + (". Recording stopped there because its buffer was full." if cap.full else ""))
-        self.on_pin_selected()
         self.update_enabled()
-
-    def selected_report(self) -> PinReport | None:
-        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
-        if not rows or rows[0].row() >= len(self.reports):
-            return None
-        return self.reports[rows[0].row()]
-
-    def on_pin_selected(self):
-        rep = self.selected_report()
-        self.draw_waveform(rep)
-        if not rep:
-            return
-        if rep.best:
-            b = rep.best
-            self.result_label.setText(
-                f"<b>GPIO{rep.pin}: {rep.baud} baud, {b.fmt}, "
-                f"{'inverted' if b.invert else 'normal'} polarity</b> — confidence {rep.confidence}"
-                f"{': ' + rep.note if rep.note else ''}")
-            alts = ", ".join(f"{c.label} ({c.score:.2f})" for c in rep.candidates[1:5])
-            self.alt_label.setText(f"Score {b.score:.3f} (lower is better). Runners-up: {alts}")
-            self.preview.setPlainText(rep.preview)
-        else:
-            self.result_label.setText(f"GPIO{rep.pin}: {rep.note or 'no UART signal found'}")
-            self.alt_label.setText("")
-            self.preview.setPlainText("")
-        self.update_enabled()
-
-    def draw_waveform(self, selected: PinReport | None):
-        self.plot.clear()
-        if not self.capture:
-            return
-        n = len(self.capture.channels)
-        ticks = []
-        for i, ch in enumerate(self.capture.channels):
-            base = (n - 1 - i) * 2.2
-            t = np.asarray(ch.times)
-            lv = np.asarray(ch.levels, dtype=float)
-            x = np.concatenate(([0.0], np.repeat(t, 2), [max(ch.end, t[-1] if len(t) else 0.0)]))
-            prev = np.concatenate(([ch.init], lv[:-1])) if len(lv) else np.array([])
-            y = np.concatenate(([ch.init], np.ravel(np.column_stack((prev, lv))), [lv[-1] if len(lv) else ch.init]))
-            pen = pg.mkPen(TRACE_COLORS[i % len(TRACE_COLORS)], width=1.5)
-            item = self.plot.plot(x, y + base, pen=pen)
-            item.setClipToView(True)
-            item.setDownsampling(auto=True, method="peak")
-            ticks.append((base + 0.5, f"GPIO{ch.pin}"))
-            for r in ch.resyncs:                    # blind gaps
-                self.plot.addItem(pg.InfiniteLine(pos=r, angle=90, pen=pg.mkPen("#bbbbbb", style=Qt.PenStyle.DotLine)))
-
-            rep = next((r for r in self.reports if r.pin == ch.pin), None)
-            if rep is selected and rep and rep.best:
-                b = rep.best
-                T = 1.0 / rep.baud
-                for f in decode(ch, rep.baud, b.fmt, b.invert)[:MAX_LABELS]:
-                    v = f.value
-                    txt = chr(v) if 32 <= v < 127 else {10: "\\n", 13: "\\r", 9: "\\t"}.get(v, f"{v:02x}")
-                    color = "#000000" if f.framing_ok and f.parity_ok else "#cf222e"
-                    ti = pg.TextItem(txt, color=color, anchor=(0.5, 1))
-                    ti.setPos(f.t + b.fmt.bits * T / 2, base + 1.35)
-                    self.plot.addItem(ti)
-                # Zoom to the first ~40 characters so bits are visible.
-                frames_t = ch.times[0] if ch.times else 0
-                self.plot.setXRange(frames_t - 2 * T, frames_t + 40 * b.fmt.bits * T, padding=0)
-        self.plot.getPlotItem().getAxis("left").setTicks([ticks, []])
-        self.plot.setYRange(-0.3, (n - 1) * 2.2 + 1.9)
 
     def apply_detected(self):
-        rep = self.selected_report()
+        rep = self.detect_view.selected_report()
         if not rep or not rep.best or not self.kit:
             return
         b = rep.best
         if rep.pin != int(self.kit.info.get("rx", 16)):
-            QMessageBox.information(
-                self, "UART Kit",
-                f"The signal is on GPIO{rep.pin}, but the terminal reads GPIO{self.kit.info.get('rx', 16)}.\n"
-                f"Move that wire to GPIO{self.kit.info.get('rx', 16)}, then apply again.")
+            self.terminal.note(f"the signal was on GPIO {rep.pin}, but the terminal reads "
+                               f"GPIO {self.kit.info.get('rx', 16)}: move the wire there")
         self.baud_combo.setCurrentText(str(rep.baud))
         self.data_combo.setCurrentText(str(b.fmt.data))
         self.parity_combo.setCurrentText(b.fmt.parity)
@@ -570,16 +543,9 @@ class MainWindow(QMainWindow):
         data, parity = int(self.data_combo.currentText()), self.parity_combo.currentText()
         stop, invert = int(self.stop_combo.currentText()), self.invert_check.isChecked()
         kit = self.kit
-        self.poll_timer.stop()
-
-        def work():
-            if kit.mode != "control":
-                kit.enter_control()
-            result = kit.set_uart(baud, data, parity, stop, invert)
-            kit.bridge()
-            return result
 
         def done(result):
+            self.settings = result
             self.terminal.note(f"device UART set to {result}")
             if baud > PC_BAUD:
                 self.terminal.note(f"this is faster than the ESP32's USB link ({PC_BAUD}): long output will have holes")
@@ -590,16 +556,15 @@ class MainWindow(QMainWindow):
                 self.tabs.blockSignals(False)
             self.terminal.setFocus()
 
-        self.run_task(work, done, "Applying UART settings…")
+        self.control_task(lambda: kit.set_uart(baud, data, parity, stop, invert), done, "Applying UART settings…")
 
     def poll(self):
         if not self.kit or self.busy() or self.kit.mode != "bridge":
             return
         try:
             data = self.kit.read_available()
-        except Exception as e:
-            self.poll_timer.stop()
-            self.statusBar().showMessage(f"Serial port error: {e}")
+        except PORT_ERRORS:
+            self.lose(unplugged=True)
             return
         self.show_unsent()
         if data:
@@ -623,13 +588,15 @@ class MainWindow(QMainWindow):
 
     def send_bytes(self, data: bytes) -> bool:
         if not self.kit or self.busy() or self.kit.mode != "bridge":
-            self.statusBar().showMessage("Not sent: the terminal isn't connected to the device right now.")
+            self.statusBar().showMessage("Not sent: the ESP32 is busy. Try again in a moment." if self.kit
+                                         else "Not sent: the ESP32 isn't connected.")
             return False
         try:
             self.kit.write(data)
             self.show_unsent()
-        except Exception as e:
-            self.statusBar().showMessage(f"Not sent: {e}")
+        except PORT_ERRORS:
+            self.lose(unplugged=True)
+            self.statusBar().showMessage("Not sent: the ESP32 isn't connected.")
             return False
         self.tx_count += len(data)
         return True
@@ -677,7 +644,6 @@ def main(port: str | None = None) -> int:
     app.setWindowIcon(app_icon())
     pg.setConfigOptions(antialias=False)
     w = MainWindow(port)
-    w.resize(1280, 860)
     w.show()
     return app.exec()
 

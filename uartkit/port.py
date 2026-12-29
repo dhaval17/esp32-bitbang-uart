@@ -33,6 +33,13 @@ PC_BAUD = 921600
 ESC = b"\x1d"
 
 
+if sys.platform == "win32":
+    PORT_ERRORS = (OSError,)
+else:
+    import termios
+    PORT_ERRORS = (OSError, termios.error)      # what using an unplugged port raises
+
+
 class PortInUse(RuntimeError):
     pass
 
